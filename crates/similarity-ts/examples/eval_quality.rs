@@ -17,10 +17,10 @@ use oxc_ast_visit::{walk, Visit};
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType, Span};
 use oxc_syntax::scope::ScopeFlags;
-use similarity_core::{calculate_tsed_from_code, TSEDOptions};
 use similarity_ts::engine;
 use similarity_ts::syntax_tree::{self, FunctionUnit, UnitKind};
 use similarity_ts::ted::{tree_edit_distance, PostOrder, TedWorkspace, UnitTree};
+use similarity_ts::{calculate_tsed_from_code, TSEDOptions};
 use std::collections::{HashMap, HashSet};
 
 struct Lcg(u64);

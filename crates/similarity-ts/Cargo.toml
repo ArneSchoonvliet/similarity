@@ -16,10 +16,8 @@ name = "similarity-ts"
 path = "src/main.rs"
 
 [dependencies]
-similarity-core = { version = "0.5.1", path = "../core" }
 clap = { version = "4.0", features = ["derive"] }
 anyhow = "1.0"
-walkdir = "2.5"
 ignore = "0.4"
 globset = "0.4"
 rayon = "1.10"
@@ -34,4 +32,3 @@ oxc_allocator = { workspace = true }
 assert_cmd = "2.0"
 predicates = "3.0"
 tempfile = "3.0"
-rayon = "1.10"

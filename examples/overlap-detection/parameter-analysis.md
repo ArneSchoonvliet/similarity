@@ -19,7 +19,7 @@ For detecting exact or near-exact code duplicates:
 
 **Recommended parameters:**
 ```bash
---overlap -t 0.8 --overlap-min-window 10 --overlap-max-window 30 --overlap-size-tolerance 0.2
+--experimental-overlap -t 0.8 --overlap-min-window 10 --overlap-max-window 30 --overlap-size-tolerance 0.2
 ```
 
 - High threshold (0.8) reduces false positives
@@ -32,7 +32,7 @@ For finding similar algorithmic patterns:
 
 **Recommended parameters:**
 ```bash
---overlap -t 0.7 --overlap-min-window 5 --overlap-max-window 20 --overlap-size-tolerance 0.3
+--experimental-overlap -t 0.7 --overlap-min-window 5 --overlap-max-window 20 --overlap-size-tolerance 0.3
 ```
 
 - Medium threshold (0.7) allows for some variation
@@ -45,7 +45,7 @@ For detecting overlaps within larger functions:
 
 **Recommended parameters:**
 ```bash
---overlap -t 0.75 --overlap-min-window 8 --overlap-max-window 25 --overlap-size-tolerance 0.25
+--experimental-overlap -t 0.75 --overlap-min-window 8 --overlap-max-window 25 --overlap-size-tolerance 0.25
 ```
 
 - Medium-high threshold (0.75) 
@@ -58,7 +58,7 @@ For production use where false positives should be minimized:
 
 **Recommended parameters:**
 ```bash
---overlap -t 0.85 --overlap-min-window 10 --overlap-max-window 30 --overlap-size-tolerance 0.15
+--experimental-overlap -t 0.85 --overlap-min-window 10 --overlap-max-window 30 --overlap-size-tolerance 0.15
 ```
 
 - High threshold (0.85) for high confidence matches
@@ -71,7 +71,7 @@ For initial exploration where you want to see all potential overlaps:
 
 **Recommended parameters:**
 ```bash
---overlap -t 0.6 --overlap-min-window 3 --overlap-max-window 15 --overlap-size-tolerance 0.4
+--experimental-overlap -t 0.6 --overlap-min-window 3 --overlap-max-window 15 --overlap-size-tolerance 0.4
 ```
 
 - Lower threshold (0.6) to catch more patterns
@@ -100,7 +100,7 @@ For initial exploration where you want to see all potential overlaps:
 Based on the analysis, the recommended default parameters are:
 
 ```bash
---overlap -t 0.75 --overlap-min-window 8 --overlap-max-window 25 --overlap-size-tolerance 0.25
+--experimental-overlap -t 0.75 --overlap-min-window 8 --overlap-max-window 25 --overlap-size-tolerance 0.25
 ```
 
 These provide a good balance between detecting meaningful overlaps and avoiding false positives.

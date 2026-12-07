@@ -1,11 +1,11 @@
 //! Grouped report for similar types (interfaces, type aliases, inline object types).
 
 use crate::{show_type_details, show_type_literal_details};
-use similarity_core::{
+use similarity_ts::groups::build_groups;
+use similarity_ts::{
     find_similar_unified_types_indexed, TypeComparisonOptions, TypeDefinition, TypeKind,
     TypeLiteralDefinition, UnifiedType,
 };
-use similarity_ts::groups::build_groups;
 use std::collections::HashMap;
 
 fn relative(path: &str, cwd: &Option<std::path::PathBuf>) -> String {

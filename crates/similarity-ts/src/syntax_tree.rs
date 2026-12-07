@@ -15,12 +15,12 @@
 //! [`FunctionUnit`]. Because pre-order subtrees are contiguous, a unit is just a range of the
 //! file tree, so nested functions share storage with their parents.
 
+use crate::ignore_directive::has_similarity_ignore_directive_in_lines;
 use oxc_ast::ast::*;
 use oxc_ast::AstKind;
 use oxc_ast_visit::{walk, Visit};
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::scope::ScopeFlags;
-use similarity_core::has_similarity_ignore_directive_in_lines;
 use std::collections::HashMap;
 
 /// Value id meaning "this node has no value".

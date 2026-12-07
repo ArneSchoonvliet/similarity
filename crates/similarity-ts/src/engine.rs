@@ -12,13 +12,13 @@ use crate::ted::{
     sketch_shared, tree_edit_distance, KindSketch, PostOrder, TedWorkspace, UnitProfile, UnitTree,
     SKETCH_BUCKETS,
 };
+use crate::type_extractor::TypeExtractor;
+use crate::{TypeDefinition, TypeLiteralDefinition};
 use ignore::WalkBuilder;
 use oxc_allocator::Allocator;
 use oxc_parser::Parser;
 use oxc_span::SourceType;
 use rayon::prelude::*;
-use similarity_core::type_extractor::TypeExtractor;
-use similarity_core::{TypeDefinition, TypeLiteralDefinition};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};

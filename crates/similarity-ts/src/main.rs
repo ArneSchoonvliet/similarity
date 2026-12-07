@@ -406,7 +406,7 @@ fn check_types(
     show_ignored: bool,
     filters: &TypeFilters,
 ) -> anyhow::Result<usize> {
-    use similarity_core::{
+    use similarity_ts::{
         find_similar_type_literals, find_similar_types, find_similar_unified_types_indexed,
         find_similar_unified_types_structured, ComparisonOptions, TypeComparisonOptions, TypeKind,
         UnifiedType,
@@ -535,7 +535,6 @@ fn check_types(
                 name_weight: naming_weight,
                 structure_weight: structural_weight,
                 threshold,
-                ..Default::default()
             };
             find_similar_unified_types_structured(
                 &all_types,
@@ -556,7 +555,7 @@ fn check_types(
         for pair in unified_pairs {
             match (&pair.type1, &pair.type2) {
                 (UnifiedType::TypeDef(def1), UnifiedType::TypeDef(def2)) => {
-                    regular_pairs.push(similarity_core::SimilarTypePair {
+                    regular_pairs.push(similarity_ts::SimilarTypePair {
                         type1: def1.clone(),
                         type2: def2.clone(),
                         result: pair.result,
@@ -564,7 +563,7 @@ fn check_types(
                 }
                 (UnifiedType::TypeLiteral(lit), UnifiedType::TypeDef(def))
                 | (UnifiedType::TypeDef(def), UnifiedType::TypeLiteral(lit)) => {
-                    literal_to_def_pairs.push(similarity_core::TypeLiteralComparisonPair {
+                    literal_to_def_pairs.push(similarity_ts::TypeLiteralComparisonPair {
                         type_literal: lit.clone(),
                         type_definition: def.clone(),
                         result: pair.result,
@@ -592,11 +591,7 @@ fn check_types(
         };
 
         let type_literal_to_literal_pairs = if include_type_literals {
-            similarity_core::find_similar_type_literals_pairs(
-                &all_type_literals,
-                threshold,
-                &options,
-            )
+            similarity_ts::find_similar_type_literals_pairs(&all_type_literals, threshold, &options)
         } else {
             Vec::new()
         };
@@ -747,15 +742,15 @@ fn get_relative_path(file_path: &str) -> String {
     }
 }
 
-fn format_type_kind(kind: &similarity_core::TypeKind) -> &'static str {
+fn format_type_kind(kind: &similarity_ts::TypeKind) -> &'static str {
     match kind {
-        similarity_core::TypeKind::Interface => "interface",
-        similarity_core::TypeKind::TypeAlias => "type",
-        similarity_core::TypeKind::TypeLiteral => "type literal",
+        similarity_ts::TypeKind::Interface => "interface",
+        similarity_ts::TypeKind::TypeAlias => "type",
+        similarity_ts::TypeKind::TypeLiteral => "type literal",
     }
 }
 
-fn show_type_details(type_def: &similarity_core::TypeDefinition) {
+fn show_type_details(type_def: &similarity_ts::TypeDefinition) {
     println!("\n\x1b[36m--- {} ({}) ---\x1b[0m", type_def.name, format_type_kind(&type_def.kind));
 
     if !type_def.generics.is_empty() {
@@ -776,7 +771,7 @@ fn show_type_details(type_def: &similarity_core::TypeDefinition) {
     }
 }
 
-fn show_type_literal_details(type_literal: &similarity_core::TypeLiteralDefinition) {
+fn show_type_literal_details(type_literal: &similarity_ts::TypeLiteralDefinition) {
     println!("\n\x1b[36m--- {} (type literal) ---\x1b[0m", type_literal.name);
 
     println!("Context: {}", format_type_literal_context(&type_literal.context));
@@ -791,18 +786,18 @@ fn show_type_literal_details(type_literal: &similarity_core::TypeLiteralDefiniti
     }
 }
 
-fn format_type_literal_context(context: &similarity_core::TypeLiteralContext) -> String {
+fn format_type_literal_context(context: &similarity_ts::TypeLiteralContext) -> String {
     match context {
-        similarity_core::TypeLiteralContext::FunctionReturn(name) => {
+        similarity_ts::TypeLiteralContext::FunctionReturn(name) => {
             format!("Function '{}' return type", name)
         }
-        similarity_core::TypeLiteralContext::FunctionParameter(func_name, param_name) => {
+        similarity_ts::TypeLiteralContext::FunctionParameter(func_name, param_name) => {
             format!("Function '{}' parameter '{}'", func_name, param_name)
         }
-        similarity_core::TypeLiteralContext::VariableDeclaration(name) => {
+        similarity_ts::TypeLiteralContext::VariableDeclaration(name) => {
             format!("Variable '{}' type annotation", name)
         }
-        similarity_core::TypeLiteralContext::ArrowFunctionReturn(name) => {
+        similarity_ts::TypeLiteralContext::ArrowFunctionReturn(name) => {
             format!("Arrow function '{}' return type", name)
         }
     }
@@ -820,7 +815,7 @@ fn check_overlaps(
     exclude_patterns: &[String],
 ) -> anyhow::Result<usize> {
     use ignore::WalkBuilder;
-    use similarity_core::{find_overlaps_across_files, OverlapOptions};
+    use similarity_ts::{find_overlaps_across_files, OverlapOptions};
     use std::collections::{HashMap, HashSet};
     use std::fs;
     use std::path::Path;
@@ -1011,7 +1006,7 @@ fn extract_code_lines(code: &str, start_line: u32, end_line: u32) -> Result<Stri
     Ok(lines[start..end].join("\n"))
 }
 
-fn show_comparison_details(result: &similarity_core::TypeComparisonResult) {
+fn show_comparison_details(result: &similarity_ts::TypeComparisonResult) {
     if !result.differences.missing_properties.is_empty() {
         println!("Missing properties: {}", result.differences.missing_properties.join(", "));
     }
@@ -1048,7 +1043,7 @@ fn check_classes(
     show_ignored: bool,
 ) -> anyhow::Result<usize> {
     use ignore::WalkBuilder;
-    use similarity_core::{extract_classes_from_code, find_similar_classes};
+    use similarity_ts::{extract_classes_from_code, find_similar_classes};
     use std::collections::HashSet;
     use std::fs;
     use std::path::Path;
@@ -1314,7 +1309,7 @@ fn check_classes(
     Ok(similar_pairs.len())
 }
 
-fn show_class_details(class: &similarity_core::ClassDefinition) {
+fn show_class_details(class: &similarity_ts::ClassDefinition) {
     println!("\n\x1b[36m--- Class {} ---\x1b[0m", class.name);
 
     if let Some(extends) = &class.extends {
@@ -1350,8 +1345,8 @@ fn show_class_details(class: &similarity_core::ClassDefinition) {
                 if method.is_generator { "*" } else { "" }
             );
             let kind_str = match method.kind {
-                similarity_core::MethodKind::Getter => "get ",
-                similarity_core::MethodKind::Setter => "set ",
+                similarity_ts::MethodKind::Getter => "get ",
+                similarity_ts::MethodKind::Setter => "set ",
                 _ => "",
             };
             println!(
@@ -1366,7 +1361,7 @@ fn show_class_details(class: &similarity_core::ClassDefinition) {
     }
 }
 
-fn show_class_comparison_details(result: &similarity_core::ClassComparisonResult) {
+fn show_class_comparison_details(result: &similarity_ts::ClassComparisonResult) {
     if !result.differences.missing_properties.is_empty() {
         println!("Missing properties: {}", result.differences.missing_properties.join(", "));
     }

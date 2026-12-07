@@ -12,10 +12,12 @@ paths: "**/*.ts,**/*.tsx,**/*.js,**/*.jsx"
 
 Run `similarity-ts` on the target project to detect duplicate functions and types, then analyze results and propose refactoring.
 
-If `similarity-ts` is not installed:
+If `similarity-ts` is not installed, install it from a checkout of this repository (the
+`similarity-ts` crate on crates.io is the upstream version, with a different metric and
+output):
 
 ```bash
-cargo install similarity-ts
+cargo install --path <checkout>/crates/similarity-ts
 ```
 
 ## Step 1: Run similarity analysis
