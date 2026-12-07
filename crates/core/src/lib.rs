@@ -14,6 +14,7 @@ pub mod generic_overlap_detector;
 pub mod generic_parser_config;
 pub mod generic_tree_sitter_parser;
 mod ignore_directive;
+pub use ignore_directive::has_similarity_ignore_directive_in_lines;
 pub mod language_parser;
 pub mod overlap_detector;
 pub mod parser;
@@ -65,8 +66,8 @@ pub use type_normalizer::{
     normalize_type, NormalizationOptions, NormalizedType, PropertyMatch,
 };
 pub use unified_type_comparator::{
-    find_similar_unified_types, find_similar_unified_types_structured, UnifiedType,
-    UnifiedTypeComparisonPair,
+    find_similar_unified_types, find_similar_unified_types_indexed,
+    find_similar_unified_types_structured, UnifiedType, UnifiedTypeComparisonPair,
 };
 
 // Structure comparator exports

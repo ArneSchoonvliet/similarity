@@ -78,8 +78,8 @@ similarity-ts ./src --no-functions --types
 # Cross-file analysis with detailed output
 similarity-ts ./src --cross-file --print
 
-# Fast mode control
-similarity-ts ./src --no-fast  # Disable bloom filter optimization
+# Timing and comparison statistics
+similarity-ts ./src --stats  # Print timing and comparison statistics
 ```
 
 ## Output Interpretation

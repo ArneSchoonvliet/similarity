@@ -1,7 +1,7 @@
 use oxc_ast::ast::*;
 use oxc_span::Span;
 
-use crate::ignore_directive::has_similarity_ignore_directive;
+use crate::ignore_directive::has_similarity_ignore_directive_in_lines;
 use crate::parser::parse_and_convert_to_tree;
 use crate::tsed::{calculate_tsed, TSEDOptions};
 
@@ -88,23 +88,77 @@ pub fn extract_functions(
         return Err(format!("Parse errors: {}", error_messages.join(", ")));
     }
 
-    let mut functions = Vec::new();
-    let mut context = ExtractionContext {
-        functions: &mut functions,
-        source_text,
-        class_name: None,
-        parent_function: None,
-    };
-
+    let mut context = ExtractionContext::new(source_text);
     extract_from_program(&ret.program, &mut context);
-    Ok(functions)
+    Ok(context.functions)
 }
 
 struct ExtractionContext<'a> {
-    functions: &'a mut Vec<FunctionDefinition>,
+    functions: Vec<FunctionDefinition>,
     source_text: &'a str,
+    /// Byte offsets of every '\n', for O(log n) line lookups.
+    newline_offsets: Vec<usize>,
+    /// `source_text.lines()`, split once for ignore-directive checks.
+    lines: Vec<&'a str>,
     class_name: Option<String>,
     parent_function: Option<String>,
+}
+
+impl<'a> ExtractionContext<'a> {
+    fn new(source_text: &'a str) -> Self {
+        let newline_offsets = source_text
+            .bytes()
+            .enumerate()
+            .filter_map(|(i, b)| (b == b'\n').then_some(i))
+            .collect();
+        ExtractionContext {
+            functions: Vec::new(),
+            source_text,
+            newline_offsets,
+            lines: source_text.lines().collect(),
+            class_name: None,
+            parent_function: None,
+        }
+    }
+
+    /// 1-based line of a byte offset: one plus the number of newlines before it.
+    fn line_of(&self, offset: u32) -> u32 {
+        let offset = offset as usize;
+        (self.newline_offsets.partition_point(|&nl| nl < offset) + 1) as u32
+    }
+
+    fn record(
+        &mut self,
+        name: String,
+        function_type: FunctionType,
+        params: &oxc_ast::ast::FormalParameters,
+        span: Span,
+        class_name: Option<String>,
+    ) {
+        let start_line = self.line_of(span.start);
+        let node_count = count_function_nodes(span, self.source_text);
+        self.functions.push(FunctionDefinition {
+            name,
+            function_type,
+            parameters: extract_parameters(params),
+            body_span: span,
+            start_line,
+            end_line: self.line_of(span.end),
+            class_name,
+            parent_function: self.parent_function.clone(),
+            node_count,
+            has_ignore_directive: has_similarity_ignore_directive_in_lines(
+                &self.lines,
+                start_line as usize,
+            ),
+        });
+    }
+
+    fn with_parent(&mut self, parent: String, f: impl FnOnce(&mut Self)) {
+        let saved_parent = self.parent_function.replace(parent);
+        f(self);
+        self.parent_function = saved_parent;
+    }
 }
 
 fn extract_from_program(program: &Program, ctx: &mut ExtractionContext) {
@@ -115,125 +169,9 @@ fn extract_from_program(program: &Program, ctx: &mut ExtractionContext) {
 
 fn extract_from_statement(stmt: &Statement, ctx: &mut ExtractionContext) {
     match stmt {
-        Statement::FunctionDeclaration(func) => {
-            if let Some(name) = &func.id {
-                let func_name = name.name.to_string();
-                let params = extract_parameters(&func.params);
-                let start_line = get_line_number(func.span.start, ctx.source_text);
-                ctx.functions.push(FunctionDefinition {
-                    name: func_name.clone(),
-                    function_type: FunctionType::Function,
-                    parameters: params,
-                    body_span: func.span,
-                    start_line,
-                    end_line: get_line_number(func.span.end, ctx.source_text),
-                    class_name: None,
-                    parent_function: ctx.parent_function.clone(),
-                    node_count: count_function_nodes(func.span, ctx.source_text),
-                    has_ignore_directive: has_similarity_ignore_directive(
-                        ctx.source_text,
-                        start_line as usize,
-                    ),
-                });
-
-                // Extract nested functions within the function body
-                if let Some(body) = &func.body {
-                    let saved_parent = ctx.parent_function.clone();
-                    ctx.parent_function = Some(func_name);
-                    extract_from_function_body(body, ctx);
-                    ctx.parent_function = saved_parent;
-                }
-            }
-        }
-        Statement::ClassDeclaration(class) => {
-            let class_name = class.id.as_ref().map(|id| id.name.to_string());
-            let saved_class_name = ctx.class_name.clone();
-            ctx.class_name = class_name.clone();
-
-            for element in &class.body.body {
-                if let ClassElement::MethodDefinition(method) = element {
-                    let method_name = match &method.key {
-                        PropertyKey::StaticIdentifier(ident) => ident.name.to_string(),
-                        PropertyKey::PrivateIdentifier(ident) => format!("#{}", ident.name),
-                        _ => "anonymous".to_string(),
-                    };
-
-                    let params = extract_parameters(&method.value.params);
-                    let function_type = if method.kind == MethodDefinitionKind::Constructor {
-                        FunctionType::Constructor
-                    } else {
-                        FunctionType::Method
-                    };
-
-                    let method_full_name = if let Some(ref class) = class_name {
-                        format!("{class}.{method_name}")
-                    } else {
-                        method_name.clone()
-                    };
-                    let start_line = get_line_number(method.span.start, ctx.source_text);
-
-                    ctx.functions.push(FunctionDefinition {
-                        name: method_name.clone(),
-                        function_type,
-                        parameters: params,
-                        body_span: method.span,
-                        start_line,
-                        end_line: get_line_number(method.span.end, ctx.source_text),
-                        class_name: class_name.clone(),
-                        parent_function: ctx.parent_function.clone(),
-                        node_count: count_function_nodes(method.span, ctx.source_text),
-                        has_ignore_directive: has_similarity_ignore_directive(
-                            ctx.source_text,
-                            start_line as usize,
-                        ),
-                    });
-
-                    // Extract nested functions within method body
-                    if let Some(body) = &method.value.body {
-                        let saved_parent = ctx.parent_function.clone();
-                        ctx.parent_function = Some(method_full_name);
-                        extract_from_function_body(body, ctx);
-                        ctx.parent_function = saved_parent;
-                    }
-                }
-            }
-
-            ctx.class_name = saved_class_name;
-        }
-        Statement::VariableDeclaration(var_decl) => {
-            for decl in &var_decl.declarations {
-                if let Some(Expression::ArrowFunctionExpression(arrow)) = &decl.init {
-                    if let BindingPattern::BindingIdentifier(ident) = &decl.id {
-                        let params = extract_parameters(&arrow.params);
-                        let arrow_name = ident.name.to_string();
-                        let start_line = get_line_number(arrow.span.start, ctx.source_text);
-                        ctx.functions.push(FunctionDefinition {
-                            name: arrow_name.clone(),
-                            function_type: FunctionType::Arrow,
-                            parameters: params,
-                            body_span: arrow.span,
-                            start_line,
-                            end_line: get_line_number(arrow.span.end, ctx.source_text),
-                            class_name: None,
-                            parent_function: ctx.parent_function.clone(),
-                            node_count: count_function_nodes(arrow.span, ctx.source_text),
-                            has_ignore_directive: has_similarity_ignore_directive(
-                                ctx.source_text,
-                                start_line as usize,
-                            ),
-                        });
-
-                        // Extract nested functions within arrow function body
-                        if !arrow.expression {
-                            let saved_parent = ctx.parent_function.clone();
-                            ctx.parent_function = Some(arrow_name);
-                            extract_from_function_body(&arrow.body, ctx);
-                            ctx.parent_function = saved_parent;
-                        }
-                    }
-                }
-            }
-        }
+        Statement::FunctionDeclaration(func) => extract_named_function(func, ctx),
+        Statement::ClassDeclaration(class) => extract_from_class(class, ctx),
+        Statement::VariableDeclaration(var_decl) => extract_from_variables(var_decl, ctx),
         Statement::ExportNamedDeclaration(export) => {
             if let Some(decl) = &export.declaration {
                 extract_from_declaration(decl, ctx);
@@ -246,32 +184,7 @@ fn extract_from_statement(stmt: &Statement, ctx: &mut ExtractionContext) {
                     .as_ref()
                     .map(|id| id.name.to_string())
                     .unwrap_or_else(|| "default".to_string());
-                let params = extract_parameters(&func.params);
-                let func_name = name.clone();
-                let start_line = get_line_number(func.span.start, ctx.source_text);
-                ctx.functions.push(FunctionDefinition {
-                    name: func_name.clone(),
-                    function_type: FunctionType::Function,
-                    parameters: params,
-                    body_span: func.span,
-                    start_line,
-                    end_line: get_line_number(func.span.end, ctx.source_text),
-                    class_name: None,
-                    parent_function: ctx.parent_function.clone(),
-                    node_count: count_function_nodes(func.span, ctx.source_text),
-                    has_ignore_directive: has_similarity_ignore_directive(
-                        ctx.source_text,
-                        start_line as usize,
-                    ),
-                });
-
-                // Extract nested functions within the function body
-                if let Some(body) = &func.body {
-                    let saved_parent = ctx.parent_function.clone();
-                    ctx.parent_function = Some(func_name);
-                    extract_from_function_body(body, ctx);
-                    ctx.parent_function = saved_parent;
-                }
+                extract_function(func, name, ctx);
             }
         }
         _ => {}
@@ -280,126 +193,91 @@ fn extract_from_statement(stmt: &Statement, ctx: &mut ExtractionContext) {
 
 fn extract_from_declaration(decl: &Declaration, ctx: &mut ExtractionContext) {
     match decl {
-        Declaration::FunctionDeclaration(func) => {
-            if let Some(name) = &func.id {
-                let func_name = name.name.to_string();
-                let params = extract_parameters(&func.params);
-                let start_line = get_line_number(func.span.start, ctx.source_text);
-                ctx.functions.push(FunctionDefinition {
-                    name: func_name.clone(),
-                    function_type: FunctionType::Function,
-                    parameters: params,
-                    body_span: func.span,
-                    start_line,
-                    end_line: get_line_number(func.span.end, ctx.source_text),
-                    class_name: None,
-                    parent_function: ctx.parent_function.clone(),
-                    node_count: count_function_nodes(func.span, ctx.source_text),
-                    has_ignore_directive: has_similarity_ignore_directive(
-                        ctx.source_text,
-                        start_line as usize,
-                    ),
-                });
-
-                // Extract nested functions within the function body
-                if let Some(body) = &func.body {
-                    let saved_parent = ctx.parent_function.clone();
-                    ctx.parent_function = Some(func_name);
-                    extract_from_function_body(body, ctx);
-                    ctx.parent_function = saved_parent;
-                }
-            }
-        }
-        Declaration::ClassDeclaration(class) => {
-            let class_name = class.id.as_ref().map(|id| id.name.to_string());
-            let saved_class_name = ctx.class_name.clone();
-            ctx.class_name = class_name.clone();
-
-            for element in &class.body.body {
-                if let ClassElement::MethodDefinition(method) = element {
-                    let method_name = match &method.key {
-                        PropertyKey::StaticIdentifier(ident) => ident.name.to_string(),
-                        PropertyKey::PrivateIdentifier(ident) => format!("#{}", ident.name),
-                        _ => "anonymous".to_string(),
-                    };
-
-                    let params = extract_parameters(&method.value.params);
-                    let function_type = if method.kind == MethodDefinitionKind::Constructor {
-                        FunctionType::Constructor
-                    } else {
-                        FunctionType::Method
-                    };
-
-                    let method_full_name = if let Some(ref class) = class_name {
-                        format!("{class}.{method_name}")
-                    } else {
-                        method_name.clone()
-                    };
-                    let start_line = get_line_number(method.span.start, ctx.source_text);
-
-                    ctx.functions.push(FunctionDefinition {
-                        name: method_name.clone(),
-                        function_type,
-                        parameters: params,
-                        body_span: method.span,
-                        start_line,
-                        end_line: get_line_number(method.span.end, ctx.source_text),
-                        class_name: class_name.clone(),
-                        parent_function: ctx.parent_function.clone(),
-                        node_count: count_function_nodes(method.span, ctx.source_text),
-                        has_ignore_directive: has_similarity_ignore_directive(
-                            ctx.source_text,
-                            start_line as usize,
-                        ),
-                    });
-
-                    // Extract nested functions within method body
-                    if let Some(body) = &method.value.body {
-                        let saved_parent = ctx.parent_function.clone();
-                        ctx.parent_function = Some(method_full_name);
-                        extract_from_function_body(body, ctx);
-                        ctx.parent_function = saved_parent;
-                    }
-                }
-            }
-
-            ctx.class_name = saved_class_name;
-        }
-        Declaration::VariableDeclaration(var) => {
-            for decl in &var.declarations {
-                if let Some(Expression::ArrowFunctionExpression(arrow)) = &decl.init {
-                    if let BindingPattern::BindingIdentifier(ident) = &decl.id {
-                        let params = extract_parameters(&arrow.params);
-                        let arrow_name = ident.name.to_string();
-                        let start_line = get_line_number(arrow.span.start, ctx.source_text);
-                        ctx.functions.push(FunctionDefinition {
-                            name: arrow_name.clone(),
-                            function_type: FunctionType::Arrow,
-                            parameters: params,
-                            body_span: arrow.span,
-                            start_line,
-                            end_line: get_line_number(arrow.span.end, ctx.source_text),
-                            class_name: None,
-                            parent_function: ctx.parent_function.clone(),
-                            node_count: count_function_nodes(arrow.span, ctx.source_text),
-                            has_ignore_directive: has_similarity_ignore_directive(
-                                ctx.source_text,
-                                start_line as usize,
-                            ),
-                        });
-
-                        // Extract nested functions within arrow function body
-                        if !arrow.expression {
-                            let saved_parent = ctx.parent_function.clone();
-                            ctx.parent_function = Some(arrow_name);
-                            extract_from_function_body(&arrow.body, ctx);
-                            ctx.parent_function = saved_parent;
-                        }
-                    }
-                }
-            }
-        }
+        Declaration::FunctionDeclaration(func) => extract_named_function(func, ctx),
+        Declaration::ClassDeclaration(class) => extract_from_class(class, ctx),
+        Declaration::VariableDeclaration(var) => extract_from_variables(var, ctx),
         _ => {}
+    }
+}
+
+/// Function declarations are only recorded when they have a name.
+fn extract_named_function(func: &Function, ctx: &mut ExtractionContext) {
+    if let Some(name) = &func.id {
+        extract_function(func, name.name.to_string(), ctx);
+    }
+}
+
+fn extract_function(func: &Function, func_name: String, ctx: &mut ExtractionContext) {
+    ctx.record(func_name.clone(), FunctionType::Function, &func.params, func.span, None);
+
+    // Extract nested functions within the function body
+    if let Some(body) = &func.body {
+        ctx.with_parent(func_name, |ctx| extract_from_function_body(body, ctx));
+    }
+}
+
+fn extract_from_class(class: &Class, ctx: &mut ExtractionContext) {
+    let class_name = class.id.as_ref().map(|id| id.name.to_string());
+    let saved_class_name = ctx.class_name.clone();
+    ctx.class_name = class_name.clone();
+
+    for element in &class.body.body {
+        if let ClassElement::MethodDefinition(method) = element {
+            let method_name = match &method.key {
+                PropertyKey::StaticIdentifier(ident) => ident.name.to_string(),
+                PropertyKey::PrivateIdentifier(ident) => format!("#{}", ident.name),
+                _ => "anonymous".to_string(),
+            };
+
+            let function_type = if method.kind == MethodDefinitionKind::Constructor {
+                FunctionType::Constructor
+            } else {
+                FunctionType::Method
+            };
+
+            let method_full_name = if let Some(ref class) = class_name {
+                format!("{class}.{method_name}")
+            } else {
+                method_name.clone()
+            };
+
+            ctx.record(
+                method_name.clone(),
+                function_type,
+                &method.value.params,
+                method.span,
+                class_name.clone(),
+            );
+
+            // Extract nested functions within method body
+            if let Some(body) = &method.value.body {
+                ctx.with_parent(method_full_name, |ctx| extract_from_function_body(body, ctx));
+            }
+        }
+    }
+
+    ctx.class_name = saved_class_name;
+}
+
+fn extract_from_variables(var_decl: &VariableDeclaration, ctx: &mut ExtractionContext) {
+    for decl in &var_decl.declarations {
+        if let Some(Expression::ArrowFunctionExpression(arrow)) = &decl.init {
+            if let BindingPattern::BindingIdentifier(ident) = &decl.id {
+                let arrow_name = ident.name.to_string();
+                ctx.record(
+                    arrow_name.clone(),
+                    FunctionType::Arrow,
+                    &arrow.params,
+                    arrow.span,
+                    None,
+                );
+
+                // Extract nested functions within arrow function body
+                if !arrow.expression {
+                    ctx.with_parent(arrow_name, |ctx| extract_from_function_body(&arrow.body, ctx));
+                }
+            }
+        }
     }
 }
 
@@ -418,23 +296,6 @@ fn extract_from_function_body(body: &FunctionBody, ctx: &mut ExtractionContext) 
     for stmt in &body.statements {
         extract_from_statement(stmt, ctx);
     }
-}
-
-fn get_line_number(offset: u32, source_text: &str) -> u32 {
-    let mut line = 1;
-    let mut current_offset = 0;
-
-    for ch in source_text.chars() {
-        if current_offset >= offset as usize {
-            break;
-        }
-        if ch == '\n' {
-            line += 1;
-        }
-        current_offset += ch.len_utf8();
-    }
-
-    line
 }
 
 /// Compare similarity between two functions

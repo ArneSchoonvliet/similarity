@@ -197,9 +197,25 @@ similarity-ts ./src --classes
 # Check classes only
 similarity-ts ./src --classes-only
 
-# Fast mode with bloom filter (default)
-similarity-ts ./src --no-fast  # disable
+# Stricter (fewer "same pattern" matches) or looser (more drifted copies)
+similarity-ts ./src --threshold 0.85
+similarity-ts ./src --threshold 0.75
+
+# Show only the 20 most impactful groups
+similarity-ts ./src --limit 20
+
+# Also check test/story/fixture files and generated or bundled files (skipped by default)
+similarity-ts ./src --include-tests --include-generated
+
+# Show timing and comparison statistics (stderr)
+similarity-ts ./src --stats
 ```
+
+Defaults: `--threshold 0.8` for functions (0.87 for types, `--type-threshold`),
+`--rename-cost 0.5`, `--min-lines 5`, `--min-tokens 50` (syntax tree nodes),
+`--min-properties 3` for types. See
+[docs/typescript-similarity.md](docs/typescript-similarity.md) for how the scores are computed
+and how these defaults were chosen.
 
 ### Python Specific
 
@@ -226,7 +242,18 @@ similarity-rs . --min-tokens 50
 
 ## Output Format
 
-The tool outputs in a VSCode-compatible format for easy navigation:
+`similarity-ts` reports groups of functions that are all similar to each other, most
+impactful first (lines that could be removed by keeping one copy). Paths are VSCode-clickable:
+
+```
+Group 3: 4 functions, 86.6-92.4% similar, ~315 duplicated lines
+  src/components/orders-panel.tsx:22-135 OrdersPanel
+  src/components/invoices-panel.tsx:22-121 InvoicesPanel  (92.4%)
+  src/components/customers-panel.tsx:56-159 CustomersPanel  (89.1%)
+  src/components/products-panel.tsx:24-134 ProductsPanel  (86.6%)
+```
+
+The other language tools use the pair format:
 
 ```
 Duplicates in src/utils.ts:
@@ -462,7 +489,10 @@ For production use, prefer the specialized tools when available.
 - Concurrent file processing
 - Memory-efficient algorithms
 - Language-specific optimizations:
-  - **TypeScript/JavaScript**: Fast mode with bloom filters (~4x faster)
+  - **TypeScript/JavaScript**: each file is parsed once (in parallel); candidate pairs come
+    from an exact inverted index, and cheap lower bounds rule out pairs before the full tree
+    edit distance runs. Results are identical to comparing every pair; a ~31K-file monorepo
+    (110K functions) runs in about 7 seconds on 16 cores.
   - **Python/Rust**: Tree-sitter based parsing
 - Intelligent filtering reduces unnecessary comparisons
 

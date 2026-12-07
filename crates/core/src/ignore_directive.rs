@@ -4,6 +4,16 @@ pub(crate) fn has_similarity_ignore_directive(source_text: &str, start_line: usi
     }
 
     let lines: Vec<&str> = source_text.lines().collect();
+    has_similarity_ignore_directive_in_lines(&lines, start_line)
+}
+
+/// Same as `has_similarity_ignore_directive`, but takes the source already split with
+/// `str::lines()` so callers checking many functions in one file split it only once.
+pub fn has_similarity_ignore_directive_in_lines(lines: &[&str], start_line: usize) -> bool {
+    if start_line <= 1 {
+        return false;
+    }
+
     if start_line > lines.len() + 1 {
         return false;
     }

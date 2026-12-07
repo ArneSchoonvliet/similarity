@@ -37,17 +37,19 @@ export function computeTotal(values: number[]): number {
     )
     .unwrap();
 
-    // Run the CLI with no size penalty since these are short functions
+    // These functions are smaller than the default minimum size
     let mut cmd = Command::cargo_bin("similarity-ts").unwrap();
     cmd.arg(dir.path())
         .arg("-t")
         .arg("0.8")
-        .arg("--no-size-penalty")
+        .arg("--min-tokens")
+        .arg("20")
         .assert()
         .success()
+        .stdout(predicate::str::contains("Found 1 duplicate group"))
         .stdout(predicate::str::contains("calculateSum"))
         .stdout(predicate::str::contains("computeTotal"))
-        .stdout(predicate::str::contains("Similarity:"));
+        .stdout(predicate::str::contains("% similar"));
 }
 
 #[test]
@@ -139,7 +141,7 @@ type UserData = {
         .stdout(predicate::str::contains("User"))
         .stdout(predicate::str::contains("Person"))
         .stdout(predicate::str::contains("UserData"))
-        .stdout(predicate::str::contains("similar-type"));
+        .stdout(predicate::str::contains("Found 1 similar type group covering 3 types"));
 }
 
 #[test]
@@ -185,6 +187,8 @@ interface IPerson {
     cmd.arg(dir.path())
         .arg("--min-lines")
         .arg("3")
+        .arg("--min-properties")
+        .arg("2")
         .assert()
         .success()
         .stdout(predicate::str::contains("Function Similarity"))
@@ -231,7 +235,8 @@ export function handleList(list: number[]): number {
     cmd.arg(dir.path())
         .arg("--threshold")
         .arg("0.5")
-        .arg("--no-size-penalty")
+        .arg("--min-tokens")
+        .arg("20")
         .assert()
         .success()
         .stdout(predicate::str::contains("processArray"))
@@ -242,6 +247,8 @@ export function handleList(list: number[]): number {
     cmd.arg(dir.path())
         .arg("--threshold")
         .arg("0.9")
+        .arg("--min-tokens")
+        .arg("20")
         .assert()
         .success()
         .stdout(predicate::str::contains("No duplicate functions found"));
@@ -289,10 +296,11 @@ export function aggregateAmount(items: number[]): number {
         .arg("0.8")
         .arg("--min-lines")
         .arg("1")
-        .arg("--no-size-penalty")
+        .arg("--min-tokens")
+        .arg("20")
         .assert()
         .success()
-        .stdout(predicate::str::contains("Found 1 duplicate cluster"))
+        .stdout(predicate::str::contains("Found 1 duplicate group covering 3 functions"))
         .stdout(predicate::str::contains("calculateSum"))
         .stdout(predicate::str::contains("computeTotal"))
         .stdout(predicate::str::contains("aggregateAmount"));
@@ -378,4 +386,119 @@ export function found() {
         .assert()
         .success()
         .stdout(predicate::str::contains("No duplicate functions found"));
+}
+
+const COPIED_FUNCTION: &str = r#"
+export function summarizeOrders(orders: Order[]): Summary {
+    const totals = new Map<string, number>();
+    for (const order of orders) {
+        if (order.status === "cancelled") {
+            continue;
+        }
+        const current = totals.get(order.customerId) ?? 0;
+        totals.set(order.customerId, current + order.amount);
+    }
+    const customers = [...totals.entries()].map(([id, amount]) => ({ id, amount }));
+    customers.sort((a, b) => b.amount - a.amount);
+    return { customers, count: customers.length };
+}
+"#;
+
+#[test]
+fn test_files_are_skipped_by_default_and_included_on_request() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("orders.spec.ts"), COPIED_FUNCTION).unwrap();
+    fs::write(dir.path().join("orders-copy.spec.ts"), COPIED_FUNCTION).unwrap();
+
+    Command::cargo_bin("similarity-ts")
+        .unwrap()
+        .arg(dir.path())
+        .arg("--no-types")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Skipped 2 test/story/fixture file(s)"))
+        .stdout(predicate::str::contains("No duplicate functions found"));
+
+    Command::cargo_bin("similarity-ts")
+        .unwrap()
+        .arg(dir.path())
+        .arg("--no-types")
+        .arg("--include-tests")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Found 1 duplicate group"))
+        .stdout(predicate::str::contains("summarizeOrders"));
+}
+
+#[test]
+fn test_project_inside_a_tests_directory_is_not_treated_as_tests() {
+    let dir = tempdir().unwrap();
+    let project = dir.path().join("tests").join("my-app");
+    fs::create_dir_all(&project).unwrap();
+    fs::write(project.join("a.ts"), COPIED_FUNCTION).unwrap();
+    fs::write(project.join("b.ts"), COPIED_FUNCTION).unwrap();
+
+    Command::cargo_bin("similarity-ts")
+        .unwrap()
+        .arg(&project)
+        .arg("--no-types")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Found 1 duplicate group"));
+}
+
+#[test]
+fn test_generated_files_are_skipped() {
+    let dir = tempdir().unwrap();
+    let generated = format!("// @generated by codegen. Do not edit.\n{COPIED_FUNCTION}");
+    fs::write(dir.path().join("a.ts"), &generated).unwrap();
+    fs::write(dir.path().join("b.ts"), &generated).unwrap();
+
+    Command::cargo_bin("similarity-ts")
+        .unwrap()
+        .arg(dir.path())
+        .arg("--no-types")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Skipped 2 generated or minified file(s)"))
+        .stdout(predicate::str::contains("No duplicate functions found"));
+}
+
+#[test]
+fn test_renamed_copy_is_found_but_different_logic_is_not() {
+    let dir = tempdir().unwrap();
+    // Renamed variables and a changed literal: still a duplicate.
+    let renamed = COPIED_FUNCTION
+        .replace("summarizeOrders", "summarizeInvoices")
+        .replace("totals", "sums")
+        .replace("current", "previous")
+        .replace("\"cancelled\"", "\"void\"");
+    // Same size, different logic.
+    let different = r#"
+export function renderReport(rows: Row[], options: Options): string {
+    const lines: string[] = [];
+    lines.push(`# ${options.title}`);
+    for (const row of rows) {
+        const label = row.label.padEnd(options.width, " ");
+        lines.push(`${label} | ${row.value.toFixed(2)}`);
+    }
+    if (options.footer) {
+        lines.push("", options.footer);
+    }
+    return lines.join("\n");
+}
+"#;
+    fs::write(dir.path().join("orders.ts"), COPIED_FUNCTION).unwrap();
+    fs::write(dir.path().join("invoices.ts"), renamed).unwrap();
+    fs::write(dir.path().join("report.ts"), different).unwrap();
+
+    Command::cargo_bin("similarity-ts")
+        .unwrap()
+        .arg(dir.path())
+        .arg("--no-types")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Found 1 duplicate group covering 2 functions"))
+        .stdout(predicate::str::contains("summarizeInvoices"))
+        .stdout(predicate::str::contains("renderReport").not());
 }

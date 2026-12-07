@@ -25,16 +25,13 @@ globset = "0.4"
 rayon = "1.10"
 oxc_parser = { workspace = true }
 oxc_ast = { workspace = true }
+oxc_ast_visit = { workspace = true }
 oxc_span = { workspace = true }
+oxc_syntax = { workspace = true }
 oxc_allocator = { workspace = true }
 
 [dev-dependencies]
 assert_cmd = "2.0"
 predicates = "3.0"
 tempfile = "3.0"
-criterion = "0.5"
 rayon = "1.10"
-
-[[bench]]
-name = "parallel_benchmark"
-harness = false

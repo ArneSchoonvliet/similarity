@@ -12,9 +12,11 @@ Calculate code similarity between functions and types across multiple programmin
   - CLI共通ユーティリティ (`cli_parallel`, `cli_output`, `cli_file_utils`)
   
 - **crates/similarity-ts**: TypeScript/JavaScript専用CLI
-  - oxc_parser を使用した高速パース
+  - oxc_parser を使用した高速パース (1ファイル1回、並列)
+  - 関数類似度: 全ノード構文木 + 厳密な木編集距離 + 転置インデックス (docs/typescript-similarity.md)
   - 型システムの類似性検出 (type_comparator, type_extractor)
   - JSX/TSX サポート
+  - テスト/ストーリー/生成ファイルはデフォルトで除外
   
 - **crates/similarity-py**: Python専用CLI
   - tree-sitter-python を使用
@@ -129,5 +131,14 @@ let similarity = similarity_core::tsed::calculate_tsed(&tree1, &tree2, options);
 - 小さい関数に対する適切なペナルティを適用する
 
 この間違いは特に新しい言語サポートを追加する際に発生しやすいため、必ず確認すること。
+
+**例外: similarity-ts (TypeScript)**: TypeScript は `calculate_tsed` を使わず、
+`crates/similarity-ts` 内の独自の指標を使う。
+- `syntax_tree.rs`: oxc の全ノードからなる構文木 (型注釈は除外) と関数ユニットの抽出
+- `ted.rs`: Zhang–Shasha の厳密な木編集距離。similarity = 1 - distance / max(size)。下界 (ラベル重複, 前順序の編集距離) もここ
+- `candidates.rs`: 下界と等価な重み付きトークンの転置インデックス (prefix filtering)。閾値に届き得るペアを漏れなく列挙する
+- `groups.rs`: 全員が互いに類似したグループ (連鎖させない)
+距離・コスト・下界を変える場合は `ted.rs` / `candidates.rs` のテスト (参照実装との一致、下界の妥当性、取りこぼしゼロ) を通し、
+`cargo run --release -p similarity-ts --example eval_quality -- <repo>` で再現率と背景一致率を確認すること。
 
 ```

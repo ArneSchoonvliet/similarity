@@ -1,7 +1,7 @@
 ---
 name: check-similarity-ts
 description: Detect duplicate TypeScript/JavaScript code using AST-based similarity analysis. Use when working with .ts/.tsx/.js/.jsx files and looking for code duplication or refactoring opportunities.
-argument-hint: "[path] [--threshold 0.85] [--print]"
+argument-hint: "[path] [--threshold 0.8] [--limit 30] [--print]"
 allowed-tools: Bash(similarity-ts *) Bash(cargo run -p similarity-ts *) Read Grep Glob
 paths: "**/*.ts,**/*.tsx,**/*.js,**/*.jsx"
 ---
@@ -27,52 +27,65 @@ similarity-ts $ARGUMENTS
 If no arguments given:
 
 ```bash
-similarity-ts . --threshold 0.85 --min-tokens 25
+similarity-ts . --limit 30
 ```
 
-For type-level duplicates (interfaces, type aliases):
-
-```bash
-similarity-ts . --threshold 0.85 --experimental-types
-```
+Functions and types are both checked by default. Test, story, fixture, generated and bundled
+files are skipped (add `--include-tests` / `--include-generated` to check them).
 
 ## Step 2: Analyze results
 
-### High-priority
-- **100% similarity**: Extract shared function
-- **95-100%**: Parameterize the small difference
-- **Duplicate types/interfaces**: Consolidate into a single definition and re-export
+Results are groups of functions that are all similar to each other, ranked by duplicated lines:
 
-### Medium-priority
-- **85-95%**: Extract common pattern, especially for API handlers and data processing
-- **Similar type literals**: Shared interface with optional fields
+```
+Group 2: 4 functions, 86.6-92.4% similar, ~315 duplicated lines
+  src/components/orders-panel.tsx:22-135 OrdersPanel
+  src/components/invoices-panel.tsx:22-121 InvoicesPanel  (92.4%)
+```
+
+Percentages are the share of the larger function that is unchanged (tree edit distance; a renamed
+variable or changed literal costs half a structural edit).
+
+### High-priority
+- **95-100%**: copies. Extract a shared function/component, or delete the stale copy
+- **85-95%**: drifted copies. Parameterize the differences
+- **Type groups**: consolidate into one definition (or a shared base type)
+
+### Check before refactoring (80-85%)
+- Often real duplicates, but some are the same recurring pattern with different logic (e.g.
+  handler skeletons). Read both before proposing a merge
 
 ### Acceptable
-- **Short utility functions** (< 5 lines) that naturally share structure
-- **Overloaded variants** that differ by type parameter
+- Framework recipes that repeat by design (route loaders, tool handlers) when the logic differs
+- Overloaded variants that differ only in types
 
 ## Step 3: Propose refactoring
 
-For each high-priority pair, show before/after code with concrete implementation.
+For each high-priority group, show before/after code with concrete implementation. Use `--print`
+to see the code of every member.
 
 ## Key Options
 
 | Option | Description |
 |--------|-------------|
-| `--threshold <0-1>` | Similarity threshold (default: 0.85) |
-| `--min-tokens <n>` | Skip functions with fewer AST nodes (recommended: 20-30) |
-| `--print` | Show actual code snippets |
-| `--experimental-types` | Enable type/interface similarity detection |
-| `--experimental-overlap` | Enable partial overlap detection |
-| `--extensions <ext>` | File extensions to check (comma-separated) |
-| `--filter-function <name>` | Filter by function name |
-| `--filter-function-body <text>` | Filter by function body content |
+| `--threshold <0-1>` | Function threshold (default 0.8; 0.85 = stricter, 0.75 = catches more edited copies) |
+| `--type-threshold <0-1>` | Type threshold (default 0.87) |
+| `--limit <n>` | Show only the n most impactful groups |
+| `--print` | Show code for every group member |
+| `--min-lines <n>` / `--min-tokens <n>` | Minimum function size (defaults 5 lines / 50 syntax nodes) |
+| `--min-properties <n>` | Minimum properties for types (default 3) |
+| `--include-tests` | Also check test, story and fixture files |
+| `--include-generated` | Also check generated/minified/bundled files |
+| `--no-functions` / `--no-types` | Check only types / only functions |
+| `--exclude <pattern>` | Skip matching paths |
+| `--filter-function <name>` | Only groups containing a matching function name |
 | `--fail-on-duplicates` | Exit code 1 if duplicates found |
+| `--stats` | Timing and comparison statistics |
 
 ## Common TS/JS refactoring patterns
 
+- **Similar components** that differ in labels/fields -> one component with props
+- **Copied hooks** (`useXState`) -> generic hook
 - **Data processing loops** with different field names -> generic mapper
-- **API handlers** with similar request/response logic -> shared middleware
-- **Validation functions** -> schema-based validation
+- **API/tool handlers** with similar request/response logic -> shared helper
 - **Duplicate interfaces** -> shared base interface with extensions
-- **Similar type literals** -> extract named type

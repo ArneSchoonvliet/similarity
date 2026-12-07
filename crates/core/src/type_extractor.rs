@@ -1,13 +1,13 @@
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    Expression, PropertyKey, Statement, TSInterfaceDeclaration, TSPropertySignature, TSType,
-    TSTypeAliasDeclaration, VariableDeclarator,
+    Expression, Program, PropertyKey, Statement, TSInterfaceDeclaration, TSPropertySignature,
+    TSType, TSTypeAliasDeclaration, VariableDeclarator,
 };
 use oxc_parser::Parser;
 use oxc_span::SourceType;
 use std::collections::HashMap;
 
-use crate::ignore_directive::has_similarity_ignore_directive;
+use crate::ignore_directive::has_similarity_ignore_directive_in_lines;
 
 #[derive(Debug, Clone)]
 pub struct TypeDefinition {
@@ -95,17 +95,24 @@ impl TypeExtractor {
             return Err(format!("Parse errors: {}", error_messages.join(", ")));
         }
 
+        Ok(self.extract_types_from_program(&ret.program))
+    }
+
+    /// Extract interfaces and type aliases from an already parsed program
+    /// (parsed from this extractor's source text).
+    pub fn extract_types_from_program(&self, program: &Program) -> Vec<TypeDefinition> {
+        let lines: Vec<&str> = self.source_text.lines().collect();
         let mut types = Vec::new();
 
-        for stmt in &ret.program.body {
+        for stmt in &program.body {
             match stmt {
                 Statement::TSInterfaceDeclaration(interface) => {
-                    if let Some(type_def) = self.extract_interface(interface) {
+                    if let Some(type_def) = self.extract_interface(interface, &lines) {
                         types.push(type_def);
                     }
                 }
                 Statement::TSTypeAliasDeclaration(type_alias) => {
-                    if let Some(type_def) = self.extract_type_alias(type_alias) {
+                    if let Some(type_def) = self.extract_type_alias(type_alias, &lines) {
                         types.push(type_def);
                     }
                 }
@@ -113,12 +120,13 @@ impl TypeExtractor {
                     if let Some(decl) = &export.declaration {
                         match decl {
                             oxc_ast::ast::Declaration::TSInterfaceDeclaration(interface) => {
-                                if let Some(type_def) = self.extract_interface(interface) {
+                                if let Some(type_def) = self.extract_interface(interface, &lines) {
                                     types.push(type_def);
                                 }
                             }
                             oxc_ast::ast::Declaration::TSTypeAliasDeclaration(type_alias) => {
-                                if let Some(type_def) = self.extract_type_alias(type_alias) {
+                                if let Some(type_def) = self.extract_type_alias(type_alias, &lines)
+                                {
                                     types.push(type_def);
                                 }
                             }
@@ -130,7 +138,7 @@ impl TypeExtractor {
             }
         }
 
-        Ok(types)
+        types
     }
 
     pub fn extract_type_literals(&self) -> Result<Vec<TypeLiteralDefinition>, String> {
@@ -145,16 +153,29 @@ impl TypeExtractor {
             return Err(format!("Parse errors: {}", error_messages.join(", ")));
         }
 
+        Ok(self.extract_type_literals_from_program(&ret.program))
+    }
+
+    /// Extract inline object type literals from an already parsed program
+    /// (parsed from this extractor's source text).
+    pub fn extract_type_literals_from_program(
+        &self,
+        program: &Program,
+    ) -> Vec<TypeLiteralDefinition> {
         let mut type_literals = Vec::new();
 
-        for stmt in &ret.program.body {
+        for stmt in &program.body {
             self.extract_type_literals_from_statement(stmt, &mut type_literals);
         }
 
-        Ok(type_literals)
+        type_literals
     }
 
-    fn extract_interface(&self, interface: &TSInterfaceDeclaration) -> Option<TypeDefinition> {
+    fn extract_interface(
+        &self,
+        interface: &TSInterfaceDeclaration,
+        lines: &[&str],
+    ) -> Option<TypeDefinition> {
         let name = interface.id.name.as_str().to_string();
         let start_line = self.get_line_number(interface.span.start as usize);
         let end_line = self.get_line_number(interface.span.end as usize);
@@ -172,11 +193,15 @@ impl TypeExtractor {
             start_line,
             end_line,
             file_path: self.file_path.clone(),
-            has_ignore_directive: has_similarity_ignore_directive(&self.source_text, start_line),
+            has_ignore_directive: has_similarity_ignore_directive_in_lines(lines, start_line),
         })
     }
 
-    fn extract_type_alias(&self, type_alias: &TSTypeAliasDeclaration) -> Option<TypeDefinition> {
+    fn extract_type_alias(
+        &self,
+        type_alias: &TSTypeAliasDeclaration,
+        lines: &[&str],
+    ) -> Option<TypeDefinition> {
         let name = type_alias.id.name.as_str().to_string();
         let start_line = self.get_line_number(type_alias.span.start as usize);
         let end_line = self.get_line_number(type_alias.span.end as usize);
@@ -193,7 +218,7 @@ impl TypeExtractor {
             start_line,
             end_line,
             file_path: self.file_path.clone(),
-            has_ignore_directive: has_similarity_ignore_directive(&self.source_text, start_line),
+            has_ignore_directive: has_similarity_ignore_directive_in_lines(lines, start_line),
         })
     }
 
