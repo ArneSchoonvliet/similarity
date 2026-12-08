@@ -3,7 +3,9 @@
 use clap::Parser;
 
 mod check;
-pub mod parallel;
+mod types_report;
+
+use similarity_ts::engine;
 
 #[derive(Parser)]
 #[command(name = "similarity-ts")]
@@ -18,9 +20,14 @@ struct Cli {
     #[arg(short, long)]
     print: bool,
 
-    /// Similarity threshold (0.0-1.0)
-    #[arg(short, long, default_value = "0.87")]
-    threshold: f64,
+    /// Similarity threshold (0.0-1.0) for functions and types
+    /// [default: functions 0.8, types 0.87]
+    #[arg(short, long)]
+    threshold: Option<f64>,
+
+    /// Similarity threshold for types only (overrides --threshold for types)
+    #[arg(long)]
+    type_threshold: Option<f64>,
 
     /// Disable function similarity checking
     #[arg(long = "no-functions")]
@@ -59,20 +66,36 @@ struct Cli {
     extensions: Option<Vec<String>>,
 
     /// Minimum lines for functions to be considered
-    #[arg(short, long, default_value = "3")]
-    min_lines: Option<u32>,
+    #[arg(short, long, default_value = "5")]
+    min_lines: u32,
 
-    /// Minimum tokens for functions to be considered
-    #[arg(long)]
-    min_tokens: Option<u32>,
+    /// Minimum size for functions to be considered, in syntax tree nodes
+    #[arg(long, default_value = "50")]
+    min_tokens: u32,
 
-    /// Rename cost for APTED algorithm
-    #[arg(short, long, default_value = "0.3")]
+    /// Cost of a renamed identifier or changed literal, relative to a structural edit (0.0-1.0)
+    #[arg(short, long, default_value = "0.5")]
     rename_cost: f64,
 
-    /// Disable size penalty for very different sized functions
-    #[arg(long)]
+    /// Deprecated, no effect: the edit distance itself accounts for size differences
+    #[arg(long, hide = true)]
     no_size_penalty: bool,
+
+    /// Also check files that look generated or minified
+    #[arg(long)]
+    include_generated: bool,
+
+    /// Also check test, story and fixture files (*.spec.*, *.test.*, *.stories.*, tests/, ...)
+    #[arg(long)]
+    include_tests: bool,
+
+    /// Minimum number of properties for a type to be compared
+    #[arg(long, default_value = "3")]
+    min_properties: usize,
+
+    /// Show only the N most impactful duplicate groups (0 = all)
+    #[arg(long, default_value = "0")]
+    limit: usize,
 
     /// Filter functions by name (substring match)
     #[arg(long)]
@@ -122,8 +145,8 @@ struct Cli {
     #[arg(long, conflicts_with = "unified_types")]
     no_unified_types: bool,
 
-    /// Disable fast mode with bloom filter pre-filtering
-    #[arg(long = "no-fast")]
+    /// Deprecated, no effect: the search is exact and no longer uses an approximate pre-filter
+    #[arg(long = "no-fast", hide = true)]
     no_fast: bool,
 
     /// Exclude directories matching the given patterns (can be specified multiple times)
@@ -153,6 +176,10 @@ struct Cli {
     /// Use new generalized structure comparison framework (experimental)
     #[arg(long)]
     use_structure_comparison: bool,
+
+    /// Print timing and comparison statistics to stderr
+    #[arg(long)]
+    stats: bool,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -171,41 +198,68 @@ fn main() -> anyhow::Result<()> {
         return Err(anyhow::anyhow!("No analyzer enabled"));
     }
 
-    // Handle mutual exclusion of min_lines and min_tokens
-    let (min_lines, min_tokens) = match (cli.min_lines, cli.min_tokens) {
-        (Some(_), Some(tokens)) => {
-            eprintln!(
-                "Warning: Both --min-lines and --min-tokens specified. Using --min-tokens={}",
-                tokens
-            );
-            (None, Some(tokens))
-        }
-        (lines, tokens) => (lines, tokens),
-    };
+    let function_threshold = cli.threshold.unwrap_or(0.8);
+    let type_threshold = cli.type_threshold.or(cli.threshold).unwrap_or(0.87);
 
     println!("Analyzing code similarity...\n");
 
+    // Deep ASTs (generated code) need more stack than rayon's default for parsing.
+    let _ = rayon::ThreadPoolBuilder::new().stack_size(64 * 1024 * 1024).build_global();
+
     let separator = "-".repeat(60);
     let mut total_duplicates = 0;
+    let mut timer = engine::PhaseTimer::new(cli.stats);
+
+    // Walk and parse once for both function and type analysis.
+    let mut parsed = Vec::new();
+    if functions_enabled || types_enabled {
+        let function_exts: Vec<&str> = match (&cli.extensions, functions_enabled) {
+            (_, false) => Vec::new(),
+            (Some(exts), true) => exts.iter().map(String::as_str).collect(),
+            (None, true) => engine::DEFAULT_FUNCTION_EXTENSIONS.to_vec(),
+        };
+        let type_exts: Vec<&str> = match (&cli.extensions, types_enabled) {
+            (_, false) => Vec::new(),
+            (Some(exts), true) => exts.iter().map(String::as_str).collect(),
+            (None, true) => engine::DEFAULT_TYPE_EXTENSIONS.to_vec(),
+        };
+        let files = engine::discover_files(&cli.paths, &function_exts, &type_exts, &cli.exclude)?;
+        timer.lap("discover files");
+        parsed = engine::parse_files(&files);
+        timer.lap("parse + extract");
+        timer.note(&format!(
+            "files: {}, function units: {}, types: {}, type literals: {}",
+            parsed.len(),
+            parsed.iter().map(|f| f.units.len()).sum::<usize>(),
+            parsed.iter().map(|f| f.types.len()).sum::<usize>(),
+            parsed.iter().map(|f| f.type_literals.len()).sum::<usize>(),
+        ));
+    }
 
     // Run functions analysis if enabled
     if functions_enabled {
         println!("=== Function Similarity ===");
-        let duplicate_count = check::check_paths(
-            cli.paths.clone(),
-            cli.threshold,
-            cli.rename_cost,
-            cli.extensions.as_ref(),
-            min_lines.unwrap_or(3),
-            min_tokens,
-            cli.no_size_penalty,
-            cli.print,
-            !cli.no_fast,
-            cli.filter_function.as_ref(),
-            cli.filter_function_body.as_ref(),
-            &cli.exclude,
-            cli.show_ignored,
-        )?;
+        let duplicate_count = check::check_functions(
+            &mut parsed,
+            &check::FunctionCheckOptions {
+                search: engine::SearchOptions {
+                    threshold: function_threshold,
+                    rename_cost: cli.rename_cost.clamp(0.0, 1.0) as f32,
+                    min_lines: cli.min_lines,
+                    min_nodes: cli.min_tokens,
+                    include_generated: cli.include_generated,
+                    include_tests: cli.include_tests,
+                    ..engine::SearchOptions::default()
+                },
+                print: cli.print,
+                filter_function: cli.filter_function.as_ref(),
+                filter_function_body: cli.filter_function_body.as_ref(),
+                show_ignored: cli.show_ignored,
+                limit: cli.limit,
+            },
+            &mut timer,
+        );
+        timer.lap("function report");
         total_duplicates += duplicate_count;
     }
 
@@ -217,9 +271,8 @@ fn main() -> anyhow::Result<()> {
     if types_enabled {
         println!("=== Type Similarity ===");
         let type_duplicate_count = check_types(
-            cli.paths.clone(),
-            cli.threshold,
-            cli.extensions.as_ref(),
+            &parsed,
+            type_threshold,
             cli.print,
             cli.types_only,
             cli.interfaces_only,
@@ -229,10 +282,16 @@ fn main() -> anyhow::Result<()> {
             cli.naming_weight,
             include_type_literals,
             unified_types_enabled,
-            &cli.exclude,
             cli.use_structure_comparison,
             cli.show_ignored,
+            &TypeFilters {
+                include_tests: cli.include_tests,
+                include_generated: cli.include_generated,
+                min_properties: cli.min_properties,
+                limit: cli.limit,
+            },
         )?;
+        timer.lap("type search + report");
         total_duplicates += type_duplicate_count;
     }
 
@@ -245,7 +304,7 @@ fn main() -> anyhow::Result<()> {
         println!("=== Class Similarity ===");
         let class_duplicate_count = check_classes(
             cli.paths.clone(),
-            cli.threshold,
+            type_threshold,
             cli.extensions.as_ref(),
             cli.print,
             !cli.include_inheritance,
@@ -266,7 +325,7 @@ fn main() -> anyhow::Result<()> {
         println!("=== Overlap Detection ===");
         let overlap_duplicate_count = check_overlaps(
             cli.paths,
-            cli.threshold,
+            type_threshold,
             cli.extensions.as_ref(),
             cli.print,
             cli.overlap_min_window,
@@ -322,11 +381,18 @@ fn create_exclude_matcher(exclude_patterns: &[String]) -> Option<globset::GlobSe
     builder.build().ok()
 }
 
+/// File and size filters for the type check.
+struct TypeFilters {
+    include_tests: bool,
+    include_generated: bool,
+    min_properties: usize,
+    limit: usize,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn check_types(
-    paths: Vec<String>,
+    parsed: &[engine::ParsedFile],
     threshold: f64,
-    extensions: Option<&Vec<String>>,
     print: bool,
     types_only: bool,
     interfaces_only: bool,
@@ -336,164 +402,87 @@ fn check_types(
     naming_weight: f64,
     include_type_literals: bool,
     unified_types: bool,
-    exclude_patterns: &[String],
     use_structure_comparison: bool,
     show_ignored: bool,
+    filters: &TypeFilters,
 ) -> anyhow::Result<usize> {
-    use ignore::WalkBuilder;
-    use similarity_core::{
-        extract_type_literals_from_code, extract_types_from_code, find_similar_type_literals,
-        find_similar_types, find_similar_unified_types, find_similar_unified_types_structured,
-        ComparisonOptions, TypeComparisonOptions, TypeKind, UnifiedType,
+    use similarity_ts::{
+        find_similar_type_literals, find_similar_types, find_similar_unified_types_indexed,
+        find_similar_unified_types_structured, ComparisonOptions, TypeComparisonOptions, TypeKind,
+        UnifiedType,
     };
-    use std::collections::HashSet;
-    use std::fs;
-    use std::path::Path;
 
-    let default_extensions = vec!["ts", "tsx", "mts", "cts"];
-    let exts: Vec<&str> =
-        extensions.map_or(default_extensions, |v| v.iter().map(String::as_str).collect());
-
-    let exclude_matcher = create_exclude_matcher(exclude_patterns);
-    let mut files = Vec::new();
-    let mut visited = HashSet::new();
-
-    // Process each path
-    for path_str in &paths {
-        let path = Path::new(path_str);
-
-        if path.is_file() {
-            // If it's a file, check extension and add it
-            if let Some(ext) = path.extension() {
-                if let Some(ext_str) = ext.to_str() {
-                    if exts.contains(&ext_str) {
-                        if let Ok(canonical) = path.canonicalize() {
-                            if visited.insert(canonical.clone()) {
-                                files.push(path.to_path_buf());
-                            }
-                        }
-                    }
-                }
-            }
-        } else if path.is_dir() {
-            // If it's a directory, walk it respecting .gitignore
-            let walker = WalkBuilder::new(path)
-                .follow_links(false)
-                .git_ignore(true) // Respect .gitignore files
-                .git_global(true) // Respect global gitignore
-                .git_exclude(true) // Respect .git/info/exclude
-                .build();
-
-            for entry in walker {
-                let entry = entry?;
-                let entry_path = entry.path();
-
-                // Skip if not a file
-                if !entry_path.is_file() {
-                    continue;
-                }
-
-                // Check if path should be excluded
-                if let Some(ref matcher) = exclude_matcher {
-                    // Check both the full path and relative path from the search root
-                    if matcher.is_match(entry_path) {
-                        continue;
-                    }
-
-                    // Also check relative path from current directory
-                    if let Ok(current_dir) = std::env::current_dir() {
-                        if let Ok(relative) = entry_path.strip_prefix(&current_dir) {
-                            if matcher.is_match(relative) {
-                                continue;
-                            }
-                        }
-                    }
-                }
-
-                // Check extension
-                if let Some(ext) = entry_path.extension() {
-                    if let Some(ext_str) = ext.to_str() {
-                        if exts.contains(&ext_str) {
-                            // Get canonical path to avoid duplicates
-                            if let Ok(canonical) = entry_path.canonicalize() {
-                                if visited.insert(canonical.clone()) {
-                                    files.push(entry_path.to_path_buf());
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        } else {
-            eprintln!("Warning: Path not found: {}", path_str);
-        }
-    }
-
-    if files.is_empty() {
+    let type_files: Vec<&engine::ParsedFile> = parsed.iter().filter(|f| f.for_types).collect();
+    if type_files.is_empty() {
         println!("No TypeScript files found in specified paths");
         return Ok(0);
     }
 
-    println!("Checking {} files for similar types...\n", files.len());
+    println!("Checking {} files for similar types...\n", type_files.len());
 
-    // Extract types from all files
+    let skipped_tests = type_files.iter().filter(|f| !filters.include_tests && f.is_test).count();
+    let skipped_generated = type_files
+        .iter()
+        .filter(|f| {
+            f.generated.is_some()
+                && !filters.include_generated
+                && (filters.include_tests || !f.is_test)
+        })
+        .count();
+    if skipped_tests > 0 {
+        println!(
+            "Skipped {} test/story/fixture file(s) (use --include-tests to check them)",
+            skipped_tests
+        );
+    }
+    if skipped_generated > 0 {
+        println!(
+            "Skipped {} generated or minified file(s) (use --include-generated to check them)",
+            skipped_generated
+        );
+    }
+
+    // Types were extracted during the shared parse; files with parse errors are skipped.
     let mut all_types = Vec::new();
     let mut all_type_literals = Vec::new();
     let mut ignored_types = Vec::new();
 
-    for file in &files {
-        match fs::read_to_string(file) {
-            Ok(content) => {
-                let file_str = file.to_string_lossy();
-
-                // Extract regular types unless type_literals_only is set
-                if !type_literals_only {
-                    match extract_types_from_code(&content, &file_str) {
-                        Ok(mut types) => {
-                            if show_ignored {
-                                ignored_types.extend(
-                                    types.iter().filter(|ty| ty.has_ignore_directive).map(|ty| {
-                                        (file.display().to_string(), ty.name.clone(), ty.start_line)
-                                    }),
-                                );
-                            }
-                            types.retain(|ty| !ty.has_ignore_directive);
-
-                            // Filter types based on command line options
-                            if types_only {
-                                types.retain(|t| t.kind == TypeKind::TypeAlias);
-                            } else if interfaces_only {
-                                types.retain(|t| t.kind == TypeKind::Interface);
-                            }
-                            all_types.extend(types);
-                        }
-                        Err(e) => {
-                            // Skip files with parse errors silently
-                            if !e.contains("Parse errors:") {
-                                eprintln!("Error in {}: {}", file.display(), e);
-                            }
-                        }
-                    }
-                }
-
-                // Extract type literals if requested
-                if include_type_literals {
-                    match extract_type_literals_from_code(&content, &file_str) {
-                        Ok(type_literals) => {
-                            all_type_literals.extend(type_literals);
-                        }
-                        Err(e) => {
-                            // Skip files with parse errors silently
-                            if !e.contains("Parse errors:") {
-                                eprintln!("Error in {}: {}", file.display(), e);
-                            }
-                        }
-                    }
-                }
+    let wanted = |f: &&&engine::ParsedFile| {
+        f.ok && (filters.include_tests || !f.is_test)
+            && (filters.include_generated || f.generated.is_none())
+    };
+    for file in type_files.iter().filter(wanted) {
+        // Regular types unless type_literals_only is set
+        if !type_literals_only {
+            let mut types = file.types.clone();
+            if show_ignored {
+                ignored_types.extend(
+                    types.iter().filter(|ty| ty.has_ignore_directive).map(|ty| {
+                        (file.path.display().to_string(), ty.name.clone(), ty.start_line)
+                    }),
+                );
             }
-            Err(e) => {
-                eprintln!("Error reading {}: {}", file.display(), e);
+            types.retain(|ty| !ty.has_ignore_directive);
+
+            // Tiny shapes ({ id, name }) match everything with the same field names.
+            types.retain(|t| t.properties.len() >= filters.min_properties);
+
+            // Filter types based on command line options
+            if types_only {
+                types.retain(|t| t.kind == TypeKind::TypeAlias);
+            } else if interfaces_only {
+                types.retain(|t| t.kind == TypeKind::Interface);
             }
+            all_types.extend(types);
+        }
+
+        if include_type_literals {
+            all_type_literals.extend(
+                file.type_literals
+                    .iter()
+                    .filter(|t| t.properties.len() >= filters.min_properties)
+                    .cloned(),
+            );
         }
     }
 
@@ -526,6 +515,17 @@ fn check_types(
         eprintln!("Warning: structural_weight + naming_weight should equal 1.0");
     }
 
+    if unified_types && !use_structure_comparison {
+        return Ok(types_report::report_type_groups(
+            &all_types,
+            &all_type_literals,
+            threshold,
+            &options,
+            print,
+            filters.limit,
+        ));
+    }
+
     // Handle unified type comparison if enabled
     let (similar_pairs, type_literal_pairs, type_literal_to_literal_pairs) = if unified_types {
         // Use unified comparison that combines all types
@@ -535,7 +535,6 @@ fn check_types(
                 name_weight: naming_weight,
                 structure_weight: structural_weight,
                 threshold,
-                ..Default::default()
             };
             find_similar_unified_types_structured(
                 &all_types,
@@ -544,8 +543,8 @@ fn check_types(
                 Some(structure_options),
             )
         } else {
-            // Use existing comparison method
-            find_similar_unified_types(&all_types, &all_type_literals, threshold, &options)
+            // Same results as find_similar_unified_types, without comparing every pair
+            find_similar_unified_types_indexed(&all_types, &all_type_literals, threshold, &options)
         };
 
         // Convert unified pairs to the existing format for display (for now)
@@ -556,7 +555,7 @@ fn check_types(
         for pair in unified_pairs {
             match (&pair.type1, &pair.type2) {
                 (UnifiedType::TypeDef(def1), UnifiedType::TypeDef(def2)) => {
-                    regular_pairs.push(similarity_core::SimilarTypePair {
+                    regular_pairs.push(similarity_ts::SimilarTypePair {
                         type1: def1.clone(),
                         type2: def2.clone(),
                         result: pair.result,
@@ -564,7 +563,7 @@ fn check_types(
                 }
                 (UnifiedType::TypeLiteral(lit), UnifiedType::TypeDef(def))
                 | (UnifiedType::TypeDef(def), UnifiedType::TypeLiteral(lit)) => {
-                    literal_to_def_pairs.push(similarity_core::TypeLiteralComparisonPair {
+                    literal_to_def_pairs.push(similarity_ts::TypeLiteralComparisonPair {
                         type_literal: lit.clone(),
                         type_definition: def.clone(),
                         result: pair.result,
@@ -592,11 +591,7 @@ fn check_types(
         };
 
         let type_literal_to_literal_pairs = if include_type_literals {
-            similarity_core::find_similar_type_literals_pairs(
-                &all_type_literals,
-                threshold,
-                &options,
-            )
+            similarity_ts::find_similar_type_literals_pairs(&all_type_literals, threshold, &options)
         } else {
             Vec::new()
         };
@@ -747,15 +742,15 @@ fn get_relative_path(file_path: &str) -> String {
     }
 }
 
-fn format_type_kind(kind: &similarity_core::TypeKind) -> &'static str {
+fn format_type_kind(kind: &similarity_ts::TypeKind) -> &'static str {
     match kind {
-        similarity_core::TypeKind::Interface => "interface",
-        similarity_core::TypeKind::TypeAlias => "type",
-        similarity_core::TypeKind::TypeLiteral => "type literal",
+        similarity_ts::TypeKind::Interface => "interface",
+        similarity_ts::TypeKind::TypeAlias => "type",
+        similarity_ts::TypeKind::TypeLiteral => "type literal",
     }
 }
 
-fn show_type_details(type_def: &similarity_core::TypeDefinition) {
+fn show_type_details(type_def: &similarity_ts::TypeDefinition) {
     println!("\n\x1b[36m--- {} ({}) ---\x1b[0m", type_def.name, format_type_kind(&type_def.kind));
 
     if !type_def.generics.is_empty() {
@@ -776,7 +771,7 @@ fn show_type_details(type_def: &similarity_core::TypeDefinition) {
     }
 }
 
-fn show_type_literal_details(type_literal: &similarity_core::TypeLiteralDefinition) {
+fn show_type_literal_details(type_literal: &similarity_ts::TypeLiteralDefinition) {
     println!("\n\x1b[36m--- {} (type literal) ---\x1b[0m", type_literal.name);
 
     println!("Context: {}", format_type_literal_context(&type_literal.context));
@@ -791,18 +786,18 @@ fn show_type_literal_details(type_literal: &similarity_core::TypeLiteralDefiniti
     }
 }
 
-fn format_type_literal_context(context: &similarity_core::TypeLiteralContext) -> String {
+fn format_type_literal_context(context: &similarity_ts::TypeLiteralContext) -> String {
     match context {
-        similarity_core::TypeLiteralContext::FunctionReturn(name) => {
+        similarity_ts::TypeLiteralContext::FunctionReturn(name) => {
             format!("Function '{}' return type", name)
         }
-        similarity_core::TypeLiteralContext::FunctionParameter(func_name, param_name) => {
+        similarity_ts::TypeLiteralContext::FunctionParameter(func_name, param_name) => {
             format!("Function '{}' parameter '{}'", func_name, param_name)
         }
-        similarity_core::TypeLiteralContext::VariableDeclaration(name) => {
+        similarity_ts::TypeLiteralContext::VariableDeclaration(name) => {
             format!("Variable '{}' type annotation", name)
         }
-        similarity_core::TypeLiteralContext::ArrowFunctionReturn(name) => {
+        similarity_ts::TypeLiteralContext::ArrowFunctionReturn(name) => {
             format!("Arrow function '{}' return type", name)
         }
     }
@@ -820,7 +815,7 @@ fn check_overlaps(
     exclude_patterns: &[String],
 ) -> anyhow::Result<usize> {
     use ignore::WalkBuilder;
-    use similarity_core::{find_overlaps_across_files, OverlapOptions};
+    use similarity_ts::{find_overlaps_across_files, OverlapOptions};
     use std::collections::{HashMap, HashSet};
     use std::fs;
     use std::path::Path;
@@ -1011,7 +1006,7 @@ fn extract_code_lines(code: &str, start_line: u32, end_line: u32) -> Result<Stri
     Ok(lines[start..end].join("\n"))
 }
 
-fn show_comparison_details(result: &similarity_core::TypeComparisonResult) {
+fn show_comparison_details(result: &similarity_ts::TypeComparisonResult) {
     if !result.differences.missing_properties.is_empty() {
         println!("Missing properties: {}", result.differences.missing_properties.join(", "));
     }
@@ -1048,7 +1043,7 @@ fn check_classes(
     show_ignored: bool,
 ) -> anyhow::Result<usize> {
     use ignore::WalkBuilder;
-    use similarity_core::{extract_classes_from_code, find_similar_classes};
+    use similarity_ts::{extract_classes_from_code, find_similar_classes};
     use std::collections::HashSet;
     use std::fs;
     use std::path::Path;
@@ -1314,7 +1309,7 @@ fn check_classes(
     Ok(similar_pairs.len())
 }
 
-fn show_class_details(class: &similarity_core::ClassDefinition) {
+fn show_class_details(class: &similarity_ts::ClassDefinition) {
     println!("\n\x1b[36m--- Class {} ---\x1b[0m", class.name);
 
     if let Some(extends) = &class.extends {
@@ -1350,8 +1345,8 @@ fn show_class_details(class: &similarity_core::ClassDefinition) {
                 if method.is_generator { "*" } else { "" }
             );
             let kind_str = match method.kind {
-                similarity_core::MethodKind::Getter => "get ",
-                similarity_core::MethodKind::Setter => "set ",
+                similarity_ts::MethodKind::Getter => "get ",
+                similarity_ts::MethodKind::Setter => "set ",
                 _ => "",
             };
             println!(
@@ -1366,7 +1361,7 @@ fn show_class_details(class: &similarity_core::ClassDefinition) {
     }
 }
 
-fn show_class_comparison_details(result: &similarity_core::ClassComparisonResult) {
+fn show_class_comparison_details(result: &similarity_ts::ClassComparisonResult) {
     if !result.differences.missing_properties.is_empty() {
         println!("Missing properties: {}", result.differences.missing_properties.join(", "));
     }

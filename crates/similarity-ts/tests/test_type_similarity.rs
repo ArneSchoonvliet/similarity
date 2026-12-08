@@ -57,7 +57,7 @@ interface Customer {
         .success()
         .stdout(predicate::str::contains("User"))
         .stdout(predicate::str::contains("Person"))
-        .stdout(predicate::str::contains("Similarity:"));
+        .stdout(predicate::str::contains("% similar"));
 }
 
 #[test]
@@ -139,7 +139,7 @@ type TUser = {
         .success()
         .stdout(predicate::str::contains("IUser"))
         .stdout(predicate::str::contains("TUser"))
-        .stdout(predicate::str::contains("Similarity:"));
+        .stdout(predicate::str::contains("% similar"));
 }
 
 #[test]

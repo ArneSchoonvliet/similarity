@@ -54,12 +54,14 @@ fn test_similarity_ignore_skips_type_duplicates() {
 interface User {
     id: string;
     email: string;
+    name: string;
 }
 
 // similarity-ignore
 interface IgnoredUser {
     id: string;
     email: string;
+    name: string;
 }
 "#,
     )

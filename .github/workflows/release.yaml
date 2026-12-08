@@ -14,11 +14,6 @@ on:
 permissions:
   contents: write
 
-env:
-  BINARIES: >-
-    similarity-ts similarity-py similarity-rs similarity-elixir
-    similarity-generic similarity-md similarity-css similarity-php
-
 jobs:
   build:
     name: Build ${{ matrix.target }}
@@ -58,8 +53,8 @@ jobs:
         with:
           shared-key: release-binaries-v1
 
-      - name: Build release binaries
-        run: cargo build --workspace --release --bins --target ${{ matrix.target }}
+      - name: Build release binary
+        run: cargo build -p similarity-ts --release --bin similarity-ts --target ${{ matrix.target }}
 
       - name: Package release archive
         id: package
@@ -68,14 +63,12 @@ jobs:
           RELEASE_TAG: ${{ steps.vars.outputs.tag }}
         run: |
           set -euo pipefail
-          archive_basename="similarity-${RELEASE_TAG}-${{ matrix.target }}"
+          archive_basename="similarity-ts-${RELEASE_TAG}-${{ matrix.target }}"
           staging_dir="$RUNNER_TEMP/$archive_basename"
 
           mkdir -p "$staging_dir"
 
-          for bin in $BINARIES; do
-            cp "target/${{ matrix.target }}/release/$bin" "$staging_dir/"
-          done
+          cp "target/${{ matrix.target }}/release/similarity-ts" "$staging_dir/"
 
           cp README.md LICENSE "$staging_dir/"
 

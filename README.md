@@ -1,470 +1,169 @@
-# similarity-ts/rs/py
+# similarity-ts
 
-High-performance code similarity detection tools written in Rust. Detects duplicate functions and similar code patterns across your codebase in multiple programming languages.
+Finds duplicated and copy-pasted code in TypeScript/JavaScript projects: functions that are
+copies or drifted copies of each other, and types (interfaces, type aliases, inline object
+types) with the same shape. Written in Rust on top of the [oxc](https://oxc.rs) parser; a
+31K-file monorepo is checked in about 7 seconds.
 
-## Tool Maturity Status
+Forked from [mizchi/similarity](https://github.com/mizchi/similarity) and reduced to the
+TypeScript/JavaScript tool, with a new function similarity engine (see
+[docs/typescript-similarity.md](docs/typescript-similarity.md)).
 
-| Tool                   | Language                  | Status                  | Description                       |
-| ---------------------- | ------------------------- | ----------------------- | --------------------------------- |
-| **similarity-ts**      | TypeScript/JavaScript     | ✅ **Production Ready** | Most mature and production-tested |
-| **similarity-py**      | Python                    | ⚠️ **Beta**             | Not production-tested yet         |
-| **similarity-rs**      | Rust                      | ⚠️ **Beta**             | Not production-tested yet         |
-| **similarity-elixir**  | Elixir                    | 🧪 **Experimental**     | Early development stage           |
-| **similarity-generic** | Go, Java, C/C++, C#, Ruby | 🧪 **Experimental**     | Early development stage           |
-| **similarity-md**      | Markdown                  | 🧪 **Experimental**     | Early development stage           |
-| **similarity-css**     | CSS/SCSS                  | 🧪 **Experimental**     | Prototype implementation          |
-
-## Features
-
-- **Zero configuration** - works out of the box
-- **Multi-language support** - TypeScript/JavaScript, Python, and Rust
-- **Fast & Accurate** - AST-based comparison, not just text matching
-- **AI-friendly output** - Easy to share with Claude, GPT-4, etc.
-
-## Quick Start
-
-### 1. Install (TypeScript/JavaScript)
+## Install
 
 ```bash
-cargo install similarity-ts
-```
-
-### 2. Detect duplicates
-
-```bash
-# Scan current directory
-similarity-ts .
-
-# Scan specific files
-similarity-ts src/utils.ts src/helpers.ts
-
-# Show actual code
-similarity-ts . --print
-```
-
-### 3. Refactor with AI
-
-Copy the output and use this prompt with Claude:
-
-```
-Run `similarity-ts .` to detect semantic code similarities. Execute this command, analyze the duplicate code patterns, and create a refactoring plan. Check `similarity-ts -h` for detailed options.
-```
-
-Example output:
-
-```
-Duplicates in src/utils.ts:
-────────────────────────────────────────────────────────────
-  src/utils.ts:10-20 calculateTotal <-> src/helpers.ts:5-15 computeSum
-  Similarity: 92.50%, Score: 9.2 points
-```
-
-The AI will analyze patterns and suggest refactoring strategies.
-
-## Documentation
-
-- [AI Assistant Guide](.claude/commands/check-similarity.md) - Refactoring workflow and best practices
-
-## Available Tools
-
-### Production Ready
-
-- **similarity-ts** - TypeScript/JavaScript similarity detection ✅ **Most mature and production-tested**
-
-### Beta (Not production-tested yet)
-
-- **similarity-py** - Python similarity detection ⚠️ _Not production-tested_
-- **similarity-rs** - Rust similarity detection ⚠️ _Not production-tested_
-
-### Experimental
-
-- **similarity-elixir** - Elixir similarity detection 🧪 _Experimental_
-- **similarity-generic** - Generic similarity detection for Go, Java, C/C++, C#, Ruby 🧪 _Experimental_
-- **similarity-md** - Markdown similarity detection 🧪 _Experimental_
-- **similarity-css** - CSS/SCSS similarity detection 🧪 _Experimental_ - Detects duplicate styles and BEM variations
-
-## Installation
-
-### Prebuilt binaries (GitHub Releases)
-
-Push a `v*` tag to publish prebuilt archives to GitHub Releases.
-
-```bash
-git tag v0.5.0
-git push origin v0.5.0
-```
-
-Each release uploads one archive per target:
-
-- `similarity-<tag>-x86_64-unknown-linux-gnu.tar.gz`
-- `similarity-<tag>-aarch64-apple-darwin.tar.gz`
-
-Each archive contains all CLI binaries (`similarity-ts`, `similarity-py`, `similarity-rs`, `similarity-elixir`, `similarity-generic`, `similarity-md`, `similarity-css`, `similarity-php`) plus `README.md` and `LICENSE`.
-
-### TypeScript/JavaScript
-
-```bash
-# Install from crates.io
-cargo install similarity-ts
-
-# Use the installed binary
-similarity-ts --help
-```
-
-### Python
-
-```bash
-# Install from crates.io
-cargo install similarity-py
-
-# Use the installed binary
-similarity-py --help
-```
-
-### Rust
-
-```bash
-# Install from crates.io
-cargo install similarity-rs
-
-# Use the installed binary
-similarity-rs --help
-```
-
-### Elixir
-
-```bash
-# Install from crates.io
-cargo install similarity-elixir
-
-# Use the installed binary
-similarity-elixir --help
-```
-
-### Other Languages (Go, Java, C/C++, C#, Ruby)
-
-```bash
-# Install from crates.io
-cargo install similarity-generic
-
-# Use the installed binary
-similarity-generic --language go main.go
-similarity-generic --language java Main.java
-```
-
-### From source
-
-```bash
-# Clone the repository
-git clone https://github.com/mizchi/similarity.git
+git clone <this repository>
 cd similarity
-
-# Build all tools
-cargo build --release
-
-# Or install specific tool
 cargo install --path crates/similarity-ts
-cargo install --path crates/similarity-py
-cargo install --path crates/similarity-rs
 ```
+
+`cargo install similarity-ts` installs the upstream crates.io release, which does not include
+the changes in this repository.
 
 ## Usage
 
-### Common Options (All Languages)
+```bash
+similarity-ts .                      # functions and types in the current directory
+similarity-ts src lib                # several paths
+similarity-ts . --limit 20           # only the 20 most impactful groups
+similarity-ts . --print              # include the code of every group member
+similarity-ts . --no-types           # functions only
+similarity-ts . --no-functions       # types only
+similarity-ts . --threshold 0.85     # stricter: fewer "same pattern, different logic" matches
+similarity-ts . --threshold 0.75     # looser: more heavily edited copies
+similarity-ts . --fail-on-duplicates # exit code 1 if anything is found (CI)
+```
 
-- `--threshold` / `-t` - Similarity threshold (0.0-1.0, default: 0.85)
-- `--min-lines` / `-m` - Minimum lines for functions (default: 3-5)
-- `--min-tokens` - Minimum AST nodes for functions
-- `--print` / `-p` - Print code in output
-- `--cross-file` / `-c` - Enable cross-file comparison
-- `--no-size-penalty` - Disable size difference penalty
+## Output
 
-### TypeScript/JavaScript Specific
+Results are groups of functions that are all similar to each other, ranked by the lines you
+would remove by keeping one copy. Paths are clickable in VSCode's terminal:
+
+```
+Group 3: 4 functions, 86.6-92.4% similar, ~315 duplicated lines
+  src/components/orders-panel.tsx:22-135 OrdersPanel
+  src/components/invoices-panel.tsx:22-121 InvoicesPanel  (92.4%)
+  src/components/customers-panel.tsx:56-159 CustomersPanel  (89.1%)
+  src/components/products-panel.tsx:24-134 ProductsPanel  (86.6%)
+```
+
+The first member is the representative. The percentage after each other member is its
+similarity to the representative: the share of the larger function that is unchanged. A `~`
+before a percentage marks an approximate score (functions over 2,500 syntax nodes).
+
+Types are reported the same way:
+
+```
+Group 1: 3 types, 93.3-100.0% similar, up to 4 properties
+  src/geometry.ts:3-8 Box (interface)
+  src/canvas/layout.ts:12-17 Rect (type)  (100.0%)
+  src/editor/selection.ts:40-45 Bounds (interface)  (93.3%)
+```
+
+## What is checked
+
+- **Functions**: function declarations and expressions, arrow functions, class and object
+  methods, callbacks (`useEffect(() => …)`, `it("…", () => …)`) and JSX handlers. Each is named
+  from its context (`Store.load`, `onClick handler in Button`).
+- **Types**: interfaces, type aliases and inline object types with at least 3 properties.
+- **Skipped by default**:
+  - functions under 5 lines or 50 syntax nodes;
+  - test, story and fixture files (`*.test.*`, `*.spec.*`, `*.stories.*`, `__tests__/`,
+    `tests/`, `fixtures/`, …), judged relative to the scanned directory;
+  - generated, minified and bundled files.
+- **Ignore comment**: `// similarity-ignore` directly above a function, type or class excludes
+  it (`--show-ignored` lists them).
+
+## Options
+
+| Option | Default | Description |
+|---|---|---|
+| `-t, --threshold <0-1>` | 0.8 (functions), 0.87 (types) | Minimum similarity |
+| `--type-threshold <0-1>` | 0.87 | Threshold for types (and classes) only |
+| `-r, --rename-cost <0-1>` | 0.5 | Cost of a renamed identifier or changed literal, relative to a structural edit |
+| `-m, --min-lines <n>` | 5 | Minimum function length in lines |
+| `--min-tokens <n>` | 50 | Minimum function size in syntax tree nodes |
+| `--min-properties <n>` | 3 | Minimum properties for a type to be compared |
+| `--limit <n>` | 0 (all) | Show only the n most impactful groups |
+| `-p, --print` | | Print the code of every group member |
+| `--include-tests` | | Also check test, story and fixture files |
+| `--include-generated` | | Also check generated, minified and bundled files |
+| `--no-functions` / `--no-types` | | Check only types / only functions |
+| `--exclude <pattern>` | | Skip paths matching a glob (repeatable) |
+| `-e, --extensions <list>` | ts, tsx, js, jsx, mjs, cjs, mts, cts | File extensions to check (types: TypeScript files only) |
+| `--filter-function <name>` | | Only groups with a function whose name contains `name` |
+| `--filter-function-body <text>` | | Only groups with a function whose code contains `text` |
+| `--fail-on-duplicates` | | Exit with code 1 when duplicates are found |
+| `--stats` | | Print timing and comparison statistics to stderr |
+
+Run `similarity-ts --help` for the full list, including the type comparison variants
+(`--interfaces-only`, `--types-only`, `--type-literals-only`, `--allow-cross-kind`,
+`--structural-weight`, `--naming-weight`, `--no-unified-types`, `--use-structure-comparison`).
+
+### Classes
 
 ```bash
-# Check for duplicate functions (default)
-similarity-ts ./src
-
-# Enable type checking (default enabled)
-similarity-ts ./src --no-types  # disable type checking
-
-# Check types only
-similarity-ts ./src --no-functions
-
-# Check classes for similarity
-similarity-ts ./src --classes
-
-# Check classes only
-similarity-ts ./src --classes-only
-
-# Fast mode with bloom filter (default)
-similarity-ts ./src --no-fast  # disable
+similarity-ts . --classes            # also compare classes
+similarity-ts . --classes-only
 ```
 
-### Python Specific
+Classes are compared by their properties and methods. Classes that `extends` or `implements`
+something are skipped unless `--include-inheritance` / `--include-implements` is given.
+
+### Partial overlaps (experimental)
 
 ```bash
-# Check Python files
-similarity-py ./src
-
-# Include test files
-similarity-py . --extensions py,test.py
+similarity-ts ./src --experimental-overlap --overlap-min-window 8 --overlap-max-window 25
 ```
 
-### Rust Specific
+Looks for copied fragments inside larger functions by comparing sliding windows of syntax
+subtrees. It uses the older TSED metric, is slow on large repositories and stops at the first
+file with a parse error.
+
+## How it works
+
+1. Every file is parsed once with oxc. Each function becomes a syntax tree with one node per
+   AST node. Operators are part of the node label; TypeScript types, `as`/`!` and formatting
+   are ignored.
+2. Two functions are compared with the exact tree edit distance (Zhang–Shasha):
+   `similarity = 1 - distance / max(size)`. Deleting, inserting or changing a node costs 1; a
+   renamed variable or changed literal costs `--rename-cost`.
+3. An inverted index and cheap lower bounds skip every pair that provably cannot reach the
+   threshold, so only a few thousand pairs get the full comparison, without missing matches.
+4. Matches are grouped so that every member of a group is similar to every other member.
+
+[docs/typescript-similarity.md](docs/typescript-similarity.md) explains the metric, the search
+and how the defaults were measured.
+
+## Using it with an AI assistant
+
+The repository ships a Claude Code skill in
+[.claude/skills/check-similarity-ts](.claude/skills/check-similarity-ts/SKILL.md). Without it,
+a prompt like this works:
+
+```
+Run `similarity-ts . --limit 30` to find duplicated code. Read the reported groups, decide
+which are real duplicates (not just the same pattern with different logic) and propose a
+refactoring for each. Check `similarity-ts -h` for options.
+```
+
+## Development
 
 ```bash
-# Check Rust files
-similarity-rs ./src
+cargo test --workspace
+cargo clippy --workspace --all-targets --all-features -- -D warnings \
+  -A clippy::uninlined-format-args -A clippy::only-used-in-recursion   # as in CI
+cargo run --release -p similarity-ts -- /path/to/project --stats
 
-# Skip test functions (test_ prefix or #[test])
-similarity-rs . --skip-test
-
-# Set minimum tokens (default: 30)
-similarity-rs . --min-tokens 50
+# Recall and background-match measurements on a real repository
+cargo run --release -p similarity-ts --example eval_quality -- /path/to/project 400
+# Random reported pairs in a similarity band, for manual review
+cargo run --release -p similarity-ts --example sample_pairs -- /path/to/project 0.8 0.5 0.80 0.85 10
 ```
 
-## Output Format
-
-The tool outputs in a VSCode-compatible format for easy navigation:
-
-```
-Duplicates in src/utils.ts:
-────────────────────────────────────────────────────────────
-  src/utils.ts:10 | L10-15 similar-function: calculateSum
-  src/utils.ts:20 | L20-25 similar-function: addNumbers
-  Similarity: 85.00%, Priority: 8.5 (lines: 10)
-```
-
-Click on the file paths in VSCode's terminal to jump directly to the code.
-
-Results are sorted by priority (lines × similarity) to help you focus on the most impactful duplications first.
-
-## AI Integration
-
-### Prompt for Code Deduplication
-
-For AI assistants (like Claude, GPT-4, etc.) to help with code deduplication:
-
-```
-`similarity-ts .` でコードの意味的な類似が得られます。あなたはこれを実行し、ソースコードの重複を検知して、リファクタリング計画を立てます。細かいオプションは similarity-ts -h で確認してください。
-```
-
-English version:
-
-```
-Run `similarity-ts .` to detect semantic code similarities. Execute this command, analyze the duplicate code patterns, and create a refactoring plan. Check `similarity-ts -h` for detailed options.
-```
-
-### Example Workflow with AI
-
-1. **Run similarity detection**:
-
-   ```bash
-   similarity-ts . --threshold 0.8 --min-lines 10
-   ```
-
-2. **Share output with AI**: Copy the similarity report to your AI assistant
-
-3. **AI analyzes patterns**: The AI will identify common patterns and suggest refactoring strategies
-
-4. **Iterative refinement**: Adjust threshold and options based on AI recommendations
-
-### Integration with Development Tools
-
-This tool can be integrated into:
-
-- Pre-commit hooks to prevent duplicate code
-- CI/CD pipelines for code quality checks
-- IDE extensions for real-time duplicate detection
-- AI-powered code review workflows
-
-## How It Works
-
-### Core Algorithm
-
-1. **AST Parsing**: Language-specific parsers convert code to ASTs
-   - TypeScript/JavaScript: oxc-parser (fast)
-   - Python/Rust: tree-sitter
-2. **Tree Extraction**: Extracts function/method nodes with structure
-3. **TSED Algorithm**: Tree Structure Edit Distance with size penalties
-4. **Similarity Score**: Normalized score between 0 and 1
-5. **Impact Calculation**: Considers code size for prioritization
-
-### Overlap Detection (Experimental)
-
-The `--experimental-overlap` flag enables detection of partial code overlaps within and across functions:
-
-```bash
-# Basic overlap detection
-similarity-ts ./src --experimental-overlap
-
-# With custom parameters
-similarity-ts ./src --experimental-overlap \
-  --threshold 0.75 \
-  --overlap-min-window 8 \
-  --overlap-max-window 25 \
-  --overlap-size-tolerance 0.25
-```
-
-**Parameters:**
-
-- `--experimental-overlap`: Enable overlap detection mode
-- `--overlap-min-window`: Minimum AST nodes to consider (default: 8)
-- `--overlap-max-window`: Maximum AST nodes to consider (default: 25)
-- `--overlap-size-tolerance`: Size variation tolerance (default: 0.25)
-
-**Use Cases:**
-
-- Finding copy-pasted code fragments within larger functions
-- Detecting similar algorithmic patterns across different contexts
-- Identifying refactoring opportunities for common code blocks
-
-### Language-Specific Features
-
-- **TypeScript**: Type similarity detection (interfaces, type aliases)
-- **Python**: Class and method detection, decorator support
-- **Rust**: Test function filtering, impl block analysis
-
-## Examples
-
-### TypeScript/JavaScript
-
-```bash
-# Find duplicate functions
-similarity-ts ./src --threshold 0.7 --print
-
-# Find similar types across files
-similarity-ts ./src --no-functions --experimental-types --cross-file --print
-
-# Comprehensive analysis
-similarity-ts ./src \
-  --threshold 0.8 \
-  --min-lines 10 \
-  --cross-file \
-  --extensions ts,tsx
-
-# Detect partial code overlaps (Experimental)
-similarity-ts ./src --experimental-overlap --threshold 0.75 --print
-```
-
-### Python
-
-```bash
-# Find duplicate functions in Python project
-similarity-py ./src --threshold 0.85 --print
-
-# Check with custom settings
-similarity-py . \
-  --min-lines 5 \
-  --extensions py
-```
-
-### Rust
-
-```bash
-# Find duplicates excluding tests
-similarity-rs ./src --skip-test --print
-
-# Strict checking with high token count
-similarity-rs . \
-  --min-tokens 50 \
-  --threshold 0.9 \
-  --skip-test
-```
-
-## Experimental: Generic Language Support
-
-> ⚠️ **EXPERIMENTAL**: The generic language support is in early development and may have limitations or bugs.
-
-### similarity-generic
-
-The `similarity-generic` tool provides experimental support for additional languages using tree-sitter parsers:
-
-- Go
-- Java
-- C
-- C++
-- C#
-- Ruby
-- Elixir
-
-#### Installation
-
-```bash
-# From crates.io (when available)
-cargo install similarity-generic
-
-# From source
-cargo install --path crates/similarity-generic
-```
-
-#### Usage
-
-```bash
-# Detect Go duplicates
-similarity-generic --language go ./src
-
-# Detect Java duplicates
-similarity-generic --language java ./src
-
-# Detect C/C++ duplicates
-similarity-generic --language c ./src
-similarity-generic --language cpp ./src
-
-# Detect C# duplicates
-similarity-generic --language csharp ./src
-
-# Detect Ruby duplicates
-similarity-generic --language ruby ./src
-
-# Detect Elixir duplicates
-similarity-generic --language elixir ./src
-
-# Common options work the same way
-similarity-generic --language go ./src --threshold 0.8 --print
-```
-
-#### Supported Languages
-
-| Language | File Extensions           | Status       |
-| -------- | ------------------------- | ------------ |
-| Go       | .go                       | Experimental |
-| Java     | .java                     | Experimental |
-| C        | .c, .h                    | Experimental |
-| C++      | .cpp, .cc, .cxx, .hpp, .h | Experimental |
-| C#       | .cs                       | Experimental |
-| Ruby     | .rb                       | Experimental |
-
-#### Custom Language Configuration
-
-You can also provide custom language configurations:
-
-```bash
-# Use custom config file
-similarity-generic --config ./my-language.json ./src
-```
-
-See [examples/configs/custom-language-template.json](crates/similarity-generic/examples/configs/custom-language-template.json) for configuration format.
-
-#### Limitations
-
-- Performance is slower than specialized tools (similarity-ts, similarity-py, similarity-rs)
-- Detection accuracy may vary by language
-- Some language-specific features may not be fully supported
-- Custom configurations require understanding of tree-sitter node types
-
-For production use, prefer the specialized tools when available.
-
-## Performance
-
-- Written in Rust for maximum performance
-- Concurrent file processing
-- Memory-efficient algorithms
-- Language-specific optimizations:
-  - **TypeScript/JavaScript**: Fast mode with bloom filters (~4x faster)
-  - **Python/Rust**: Tree-sitter based parsing
-- Intelligent filtering reduces unnecessary comparisons
+Prebuilt binaries: pushing a `v*` tag runs `.github/workflows/release.yaml`, which publishes
+`similarity-ts-<tag>-<target>.tar.gz` archives for Linux x86_64 and macOS arm64 to GitHub
+Releases.
 
 ## License
 

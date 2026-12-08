@@ -9,6 +9,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - GitHub Releases workflow for publishing prebuilt Mac/Linux CLI archives on `v*` tags
+- `--limit`, `--stats`, `--type-threshold`, `--min-properties`, `--include-tests`,
+  `--include-generated` and `--rename-cost` for `similarity-ts`
+- `eval_quality` and `sample_pairs` examples for measuring recall, background matches and
+  precision on a real repository
+
+### Changed
+- `similarity-ts` function similarity rewritten: full syntax trees, exact Zhang–Shasha tree edit
+  distance, an exact inverted-index candidate search and groups of mutually similar functions
+  (see `docs/typescript-similarity.md`). A 31K-file repository now takes seconds instead of
+  hours
+- Output is grouped and ranked by duplicated lines, for functions and types
+- New defaults: threshold 0.8 for functions and 0.87 for types, functions need 5 lines and
+  50 syntax nodes, types need 3 properties; test, story, fixture, generated and bundled files
+  are skipped
+- The `similarity-core` library was merged into `similarity-ts`
+
+### Removed
+- All tools except `similarity-ts`: `similarity-py`, `similarity-rs`, `similarity-elixir`,
+  `similarity-generic`, `similarity-md`, `similarity-css`, `similarity-php`, `similarity-mbt`
+- The deprecated TypeScript prototype (`__deprecated/`), its fixtures and benchmarks, and
+  documentation of the previous function pipeline
+- `--no-size-penalty` and `--no-fast` no longer have an effect (hidden, kept for compatibility)
 
 ## [0.5.0] - 2026-04-11
 
