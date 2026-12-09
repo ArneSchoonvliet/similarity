@@ -201,24 +201,26 @@ pub const SKETCH_BUCKETS: usize = 32;
 /// Fixed-size histogram of node kinds: the most common kinds get their own bucket, all
 /// others share the last one. `sketch_shared(a, b) >= shared_labels(a, b)`, so it is a valid
 /// (and very cheap) first filter.
+///
+/// Counts are exact: a bucket holds at most the unit's size, which fits in a `u32`. (Capped
+/// counts would make the sketch *smaller* than the real overlap and drop valid pairs.)
 #[derive(Clone, Copy)]
-pub struct KindSketch([u16; SKETCH_BUCKETS]);
+pub struct KindSketch([u32; SKETCH_BUCKETS]);
 
 impl KindSketch {
     /// `bucket_of` maps a label to its bucket (`SKETCH_BUCKETS - 1` for "other").
     pub fn new(profile: &UnitProfile, bucket_of: &impl Fn(u32) -> usize) -> Self {
-        let mut counts = [0u16; SKETCH_BUCKETS];
+        let mut counts = [0u32; SKETCH_BUCKETS];
         for &(label, count) in &profile.label_counts {
-            let b = bucket_of(label);
-            counts[b] = counts[b].saturating_add(count.min(u32::from(u16::MAX)) as u16);
+            counts[bucket_of(label)] += count;
         }
         KindSketch(counts)
     }
 }
 
-/// Upper bound on [`shared_labels`]. Saturated buckets only make it larger.
+/// Upper bound on [`shared_labels`]: within a bucket, at most the smaller count can match.
 pub fn sketch_shared(a: &KindSketch, b: &KindSketch) -> usize {
-    a.0.iter().zip(&b.0).map(|(&x, &y)| usize::from(x.min(y))).sum()
+    a.0.iter().zip(&b.0).map(|(&x, &y)| x.min(y) as usize).sum()
 }
 
 /// Size of the multiset intersection of node kinds.
@@ -477,5 +479,22 @@ mod tests {
         let u = UnitTree { labels: &other, values: &values, sizes: &sizes };
         b.load(u);
         assert_eq!(tree_edit_distance(&a, &b, 0.4, &mut ws), 4.0);
+    }
+
+    #[test]
+    fn sketch_never_undercounts_shared_labels() {
+        // Two identical units far larger than any 16-bit counter, with several kinds sharing
+        // the "other" bucket.
+        let profile = || UnitProfile {
+            label_counts: vec![(1, 300_000), (2, 70_000), (3, 70_000), (4, 70_000)],
+            full_labels: Vec::new(),
+        };
+        let (a, b) = (profile(), profile());
+        for other_bucket in [SKETCH_BUCKETS - 1, 0] {
+            let bucket_of = |label: u32| if label == 1 { 0 } else { other_bucket };
+            let (sa, sb) = (KindSketch::new(&a, &bucket_of), KindSketch::new(&b, &bucket_of));
+            assert!(sketch_shared(&sa, &sb) >= shared_labels(&a, &b));
+        }
+        assert_eq!(shared_labels(&a, &b), 510_000);
     }
 }

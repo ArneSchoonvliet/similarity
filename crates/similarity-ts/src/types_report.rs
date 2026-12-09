@@ -1,7 +1,7 @@
 //! Grouped report for similar types (interfaces, type aliases, inline object types).
 
 use crate::{show_type_details, show_type_literal_details};
-use similarity_ts::groups::build_groups;
+use similarity_ts::groups::{build_groups, distinct_members, home_group_numbers};
 use similarity_ts::{
     find_similar_unified_types_indexed, TypeComparisonOptions, TypeDefinition, TypeKind,
     TypeLiteralDefinition, UnifiedType,
@@ -91,7 +91,8 @@ pub fn report_type_groups(
             .then(groups[x].members.cmp(&groups[y].members))
     });
 
-    let covered: usize = groups.iter().map(|g| g.members.len()).sum();
+    let covered = distinct_members(&groups);
+    let home_group = home_group_numbers(&groups, &order);
     println!(
         "\nFound {} similar type group{} covering {} types:",
         groups.len(),
@@ -128,7 +129,12 @@ pub fn report_type_groups(
                 describe(ty)
             );
             if k == 0 {
-                println!("  {}", location);
+                match home_group.get(&m) {
+                    Some(n) if group.rep_in_other_group => {
+                        println!("  {}  (also in group {})", location, n)
+                    }
+                    _ => println!("  {}", location),
+                }
             } else {
                 println!("  {}  ({:.1}%)", location, group.similarity_to_rep[k] * 100.0);
             }

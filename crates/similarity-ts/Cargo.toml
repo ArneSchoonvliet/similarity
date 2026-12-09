@@ -1,6 +1,6 @@
 [package]
 name = "similarity-ts"
-version = "0.5.1"
+version = "0.6.0"
 edition = "2021"
 license = "MIT"
 description = "CLI tool for detecting code duplication in TypeScript/JavaScript projects"
@@ -27,6 +27,7 @@ oxc_ast_visit = { workspace = true }
 oxc_span = { workspace = true }
 oxc_syntax = { workspace = true }
 oxc_allocator = { workspace = true }
+mimalloc = { version = "0.1.52", default-features = false }
 
 [dev-dependencies]
 assert_cmd = "2.0"

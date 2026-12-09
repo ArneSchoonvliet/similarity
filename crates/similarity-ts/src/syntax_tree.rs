@@ -14,6 +14,9 @@
 //! Every function-like node (declarations, expressions, arrows, methods, callbacks) becomes a
 //! [`FunctionUnit`]. Because pre-order subtrees are contiguous, a unit is just a range of the
 //! file tree, so nested functions share storage with their parents.
+//!
+//! Statement lists (block bodies) and JSX children lists are recorded as [`SiblingList`]s:
+//! they are where code gets copied in pieces, and the block search compares runs of them.
 
 use crate::ignore_directive::has_similarity_ignore_directive_in_lines;
 use oxc_ast::ast::*;
@@ -38,6 +41,26 @@ pub struct FileTree {
     pub sizes: Vec<u32>,
     /// File-local value strings; index 0 is the empty "no value" entry.
     pub values_table: Vec<String>,
+    /// Statement lists and JSX children lists, in source order.
+    pub lists: Vec<SiblingList>,
+}
+
+/// A run of sibling statements (a block body) or JSX children.
+#[derive(Debug, Clone, Default)]
+pub struct SiblingList {
+    /// Innermost enclosing function unit (index into the file's unit list).
+    pub unit: Option<u32>,
+    pub items: Vec<ListItem>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ListItem {
+    /// The item's node in the file tree; it spans `node..node + sizes[node]`.
+    pub node: u32,
+    pub start_line: u32,
+    pub end_line: u32,
+    /// Function and class declarations: compared as functions, never part of a block.
+    pub barrier: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +95,7 @@ pub struct FunctionUnit {
     pub span: Span,
     pub start_line: u32,
     pub end_line: u32,
+    /// Has a `similarity-ignore` directive, or sits inside a unit that has one.
     pub ignored: bool,
 }
 
@@ -109,8 +133,11 @@ pub fn build(program: &Program<'_>, source: &str) -> (FileTree, Vec<FunctionUnit
 struct Pending {
     name: String,
     kind: UnitKind,
-    /// Span used for line numbers (e.g. the whole method, including its key).
+    /// Span used for line numbers and the ignore directive (e.g. the whole method including
+    /// its key, or the whole `const x = ...` declarator).
     display_span: Option<Span>,
+    /// Method or property of the innermost class (not of an object literal inside it).
+    class_member: bool,
 }
 
 struct Builder<'s> {
@@ -186,35 +213,51 @@ impl<'s> Builder<'s> {
         kind: UnitKind,
         span: Option<Span>,
     ) {
-        self.pending.insert(function_start, Pending { name, kind, display_span: span });
+        let pending = Pending { name, kind, display_span: span, class_member: false };
+        self.pending.insert(function_start, pending);
+    }
+
+    fn name_class_member(&mut self, function_start: u32, name: String, kind: UnitKind, span: Span) {
+        let pending = Pending { name, kind, display_span: Some(span), class_member: true };
+        self.pending.insert(function_start, pending);
     }
 
     /// Start a unit for the function node that is about to be emitted.
     fn begin_unit(&mut self, span: Span, own_name: Option<String>, default_kind: UnitKind) {
         let pending = self.pending.remove(&span.start);
-        let (name, kind, display_span) = match (pending, own_name) {
-            (Some(p), own) => (own.unwrap_or(p.name), p.kind, p.display_span.unwrap_or(span)),
-            (None, Some(own)) => (own, default_kind, span),
+        let (name, kind, display_span, class_member) = match (pending, own_name) {
+            (Some(p), own) => {
+                (own.unwrap_or(p.name), p.kind, p.display_span.unwrap_or(span), p.class_member)
+            }
+            (None, Some(own)) => (own, default_kind, span, false),
             (None, None) => {
                 let name = match self.unit_stack.last() {
                     Some(&parent) => format!("<anonymous in {}>", self.units[parent as usize].name),
                     None => "<anonymous>".to_string(),
                 };
-                (name, UnitKind::Anonymous, span)
+                (name, UnitKind::Anonymous, span, false)
             }
         };
         let start_line = self.line_of(display_span.start);
+        let parent = self.unit_stack.last().copied();
+        // An ignored function hides everything inside it (callbacks, handlers...).
+        let ignored = parent.is_some_and(|p| self.units[p as usize].ignored)
+            || has_similarity_ignore_directive_in_lines(&self.lines, start_line as usize);
         let unit = FunctionUnit {
             root: self.tree.labels.len() as u32,
             size: 0,
             name,
             kind,
-            class_name: self.class_stack.last().cloned().flatten(),
-            parent: self.unit_stack.last().copied(),
+            class_name: if class_member {
+                self.class_stack.last().cloned().flatten()
+            } else {
+                None
+            },
+            parent,
             span: display_span,
             start_line,
             end_line: self.line_of(display_span.end),
-            ignored: has_similarity_ignore_directive_in_lines(&self.lines, start_line as usize),
+            ignored,
         };
         self.unit_stack.push(self.units.len() as u32);
         self.units.push(unit);
@@ -331,6 +374,41 @@ impl<'a> Visit<'a> for Builder<'_> {
         }
     }
 
+    // --- Sibling lists ----------------------------------------------------------------
+
+    fn visit_statements(&mut self, it: &oxc_allocator::Vec<'a, Statement<'a>>) {
+        let mut items = Vec::with_capacity(it.len());
+        for statement in it {
+            let node = self.tree.labels.len() as u32;
+            self.visit_statement(statement);
+            let barrier = match statement {
+                Statement::FunctionDeclaration(_) | Statement::ClassDeclaration(_) => true,
+                Statement::ExportNamedDeclaration(e) => matches!(
+                    e.declaration,
+                    Some(Declaration::FunctionDeclaration(_) | Declaration::ClassDeclaration(_))
+                ),
+                Statement::ExportDefaultDeclaration(e) => matches!(
+                    e.declaration,
+                    ExportDefaultDeclarationKind::FunctionDeclaration(_)
+                        | ExportDefaultDeclarationKind::ClassDeclaration(_)
+                ),
+                _ => false,
+            };
+            self.list_item(&mut items, node, statement.span(), barrier);
+        }
+        self.push_list(items);
+    }
+
+    fn visit_jsx_children(&mut self, it: &oxc_allocator::Vec<'a, JSXChild<'a>>) {
+        let mut items = Vec::with_capacity(it.len());
+        for child in it {
+            let node = self.tree.labels.len() as u32;
+            self.visit_jsx_child(child);
+            self.list_item(&mut items, node, child.span(), false);
+        }
+        self.push_list(items);
+    }
+
     // --- Function units ---------------------------------------------------------------
 
     fn visit_function(&mut self, it: &Function<'a>, _flags: ScopeFlags) {
@@ -373,14 +451,14 @@ impl<'a> Visit<'a> for Builder<'_> {
             MethodDefinitionKind::Method => UnitKind::Method,
         };
         let name = self.key_name(&it.key);
-        self.name_function(it.value.span.start, name, kind, Some(it.span));
+        self.name_class_member(it.value.span.start, name, kind, it.span);
         walk::walk_method_definition(self, it);
     }
 
     fn visit_property_definition(&mut self, it: &PropertyDefinition<'a>) {
         if let Some(start) = it.value.as_ref().and_then(function_start) {
             let name = self.key_name(&it.key);
-            self.name_function(start, name, UnitKind::Property, Some(it.span));
+            self.name_class_member(start, name, UnitKind::Property, it.span);
         }
         walk::walk_property_definition(self, it);
     }
@@ -393,18 +471,21 @@ impl<'a> Visit<'a> for Builder<'_> {
         walk::walk_object_property(self, it);
     }
 
+    // Bound functions report the whole declaration (`const Foo = forwardRef(` included): it is
+    // where the ignore directive goes, and the function may start on a later line.
+
     fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
         if let (BindingPattern::BindingIdentifier(id), Some(init)) = (&it.id, &it.init) {
             let name = id.name.as_str().to_string();
             if let Some(start) = function_start(init) {
-                self.name_function(start, name, UnitKind::Bound, None);
+                self.name_function(start, name, UnitKind::Bound, Some(it.span));
             } else if let Expression::CallExpression(call) = unwrap_expression(init) {
                 // `const Foo = memo((props) => ...)`, `const onSave = useCallback(async () => ...)`:
                 // the wrapped function is what the name refers to.
                 if let Some(start) =
                     call.arguments.iter().find_map(|a| a.as_expression().and_then(function_start))
                 {
-                    self.name_function(start, name, UnitKind::Bound, None);
+                    self.name_function(start, name, UnitKind::Bound, Some(it.span));
                 }
             }
         }
@@ -414,7 +495,7 @@ impl<'a> Visit<'a> for Builder<'_> {
     fn visit_assignment_expression(&mut self, it: &AssignmentExpression<'a>) {
         if let Some(start) = function_start(&it.right) {
             let name = self.text(it.left.span(), 60);
-            self.name_function(start, name, UnitKind::Bound, None);
+            self.name_function(start, name, UnitKind::Bound, Some(it.span));
         }
         walk::walk_assignment_expression(self, it);
     }
@@ -465,6 +546,30 @@ impl<'a> Visit<'a> for Builder<'_> {
 }
 
 impl Builder<'_> {
+    /// Record the item that was just emitted starting at `node` (dropped nodes such as type
+    /// declarations or whitespace emit nothing and are skipped).
+    fn list_item(&self, items: &mut Vec<ListItem>, node: u32, span: Span, barrier: bool) {
+        if (self.tree.labels.len() as u32) > node {
+            debug_assert_eq!(
+                self.tree.sizes[node as usize] as usize,
+                self.tree.labels.len() - node as usize
+            );
+            items.push(ListItem {
+                node,
+                start_line: self.line_of(span.start),
+                end_line: self.line_of(span.end),
+                barrier,
+            });
+        }
+    }
+
+    fn push_list(&mut self, items: Vec<ListItem>) {
+        if !items.is_empty() {
+            let unit = self.unit_stack.last().copied();
+            self.tree.lists.push(SiblingList { unit, items });
+        }
+    }
+
     fn key_name(&self, key: &PropertyKey<'_>) -> String {
         match key {
             PropertyKey::StaticIdentifier(id) => id.name.as_str().to_string(),
@@ -507,18 +612,8 @@ impl Builder<'_> {
 
 /// Heuristic for generated or minified files, which are not worth reporting duplicates in.
 pub fn looks_generated(source: &str) -> Option<&'static str> {
-    let head: String = source.lines().take(8).collect::<Vec<_>>().join("\n").to_lowercase();
-    for marker in [
-        "@generated",
-        "auto-generated",
-        "autogenerated",
-        "do not edit",
-        "generated by",
-        "this file was generated",
-    ] {
-        if head.contains(marker) {
-            return Some("generated-file header");
-        }
+    if header_comment_lines(source).any(is_generated_notice) {
+        return Some("generated-file header");
     }
     let lines = source.lines().count().max(1);
     if source.len() > 20_000 && source.len() / lines > 300 {
@@ -538,6 +633,52 @@ pub fn looks_generated(source: &str) -> Option<&'static str> {
         return Some("bundled output");
     }
     None
+}
+
+/// The comment lines at the very top of a file, before its first line of code. Generators put
+/// their notice there; comments further down (or in code) are about the code, not the file.
+fn header_comment_lines(source: &str) -> impl Iterator<Item = &str> {
+    let mut in_block = false;
+    source.lines().take(60).map(str::trim).map_while(move |line| {
+        if in_block {
+            in_block = !line.contains("*/");
+            return Some(line);
+        }
+        if line.is_empty() || line.starts_with("#!") || line.starts_with("//") {
+            return Some(line);
+        }
+        if line.starts_with("/*") {
+            in_block = !line.contains("*/");
+            return Some(line);
+        }
+        None
+    })
+}
+
+/// A generator's notice about the file itself: `// Code generated by X. DO NOT EDIT.`,
+/// `/* auto-generated */`, `@generated`, `This file was automatically generated by ...`.
+/// Comments that merely mention generated things ("their auto-generated facets", "NOT
+/// regenerated by") do not count.
+fn is_generated_notice(line: &str) -> bool {
+    let text = line.trim_start_matches(['/', '*', '!', ' ', '\t']).to_lowercase();
+    let words: Vec<&str> = text
+        .split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '@'))
+        .filter(|w| !w.is_empty())
+        .collect();
+    let generated = |w: &&str| matches!(*w, "generated" | "auto-generated" | "autogenerated");
+    // "Generated by X" opening a comment; not a wrapped prose line that starts with the word.
+    let opens_comment = line.starts_with("//") || line.starts_with("/*");
+    let starts_with_notice = opens_comment
+        && match words.as_slice() {
+            ["auto-generated" | "autogenerated", ..] => true,
+            ["generated", next, ..] => matches!(*next, "by" | "with" | "from" | "using" | "via"),
+            ["automatically" | "code", second, ..] => generated(second),
+            _ => false,
+        };
+    text.contains("do not edit")
+        || words.contains(&"@generated")
+        || starts_with_notice
+        || (text.contains("this file") && words.iter().any(generated))
 }
 
 #[cfg(test)]
@@ -593,6 +734,66 @@ function Button() { return <button onClick={() => go()}>Go</button>; }
     }
 
     #[test]
+    fn object_functions_inside_class_methods_are_not_class_members() {
+        let source = "class Store {\n  build() {\n    return { save: async (x) => x };\n  }\n}\n";
+        let (_, units) = units_of(source, "a.ts");
+        let names: Vec<String> = units.iter().map(FunctionUnit::display_name).collect();
+        assert_eq!(names, vec!["Store.build", "save"]);
+    }
+
+    #[test]
+    fn bound_functions_start_at_their_declaration() {
+        let source = r#"// similarity-ignore
+export const Button = React.forwardRef<HTMLButtonElement, Props>(
+  ({ className, ...props }, ref) => {
+    return <button ref={ref} className={className} {...props} />;
+  },
+);
+const handler =
+  (event) => {
+    log(event);
+  };
+"#;
+        let (_, units) = units_of(source, "a.tsx");
+        assert_eq!(units[0].name, "Button");
+        assert_eq!((units[0].start_line, units[0].end_line), (2, 6));
+        assert!(units[0].ignored);
+        assert_eq!(units[1].name, "handler");
+        assert_eq!((units[1].start_line, units[1].end_line), (7, 10));
+        assert!(!units[1].ignored);
+    }
+
+    #[test]
+    fn ignore_directive_covers_nested_functions() {
+        let source = r#"// similarity-ignore
+function Panel() {
+  useEffect(() => {
+    start();
+  }, []);
+  return <div onClick={() => go()} />;
+}
+function Other() {
+  useEffect(() => {
+    start();
+  }, []);
+}
+"#;
+        let (_, units) = units_of(source, "a.tsx");
+        let ignored: Vec<(&str, bool)> =
+            units.iter().map(|u| (u.name.as_str(), u.ignored)).collect();
+        assert_eq!(
+            ignored,
+            vec![
+                ("Panel", true),
+                ("useEffect callback", true),
+                ("onClick handler in Panel", true),
+                ("Other", false),
+                ("useEffect callback", false),
+            ]
+        );
+    }
+
+    #[test]
     fn types_and_wrappers_do_not_change_the_tree() {
         let typed = "function f(a: number, b: Map<string, number>): number { return (a as number) + b.get('x')!; }";
         let plain = "function g(a, b) { return a + b.get('x'); }";
@@ -624,6 +825,21 @@ function Button() { return <button onClick={() => go()}>Go</button>; }
             .is_some());
         assert!(looks_generated("export function f() {}\n").is_none());
         assert!(looks_generated("// Generated by Wrangler by running `wrangler types`\n").is_some());
+        let header = "/* eslint-disable */\n\n// @ts-nocheck\n\n// This file was automatically generated by TanStack Router.\nexport const x = 1;";
+        assert!(looks_generated(header).is_some());
+        assert!(looks_generated("// Code generated by protoc-gen-ts. DO NOT EDIT.\n").is_some());
+        assert!(
+            looks_generated("/**\n * This file is generated by kysely-codegen.\n */\n").is_some()
+        );
+        // Mentions of generated things in ordinary comments or code are not a generator notice.
+        let doc = "import { api } from './api';\n\n/** Uploads the thumbnail generated by the worker. */\nexport async function upload() {}\n";
+        assert!(looks_generated(doc).is_none());
+        let top = "/** Thumbnails generated by the worker. Do not call directly. */\nexport function f() {}\n";
+        assert!(looks_generated(top).is_none());
+        let about = "/**\n * This file is NOT regenerated by `pnpm sync`.\n * Builds their auto-generated per-item facets.\n */\nexport function f() {}\n";
+        assert!(looks_generated(about).is_none());
+        let wrapped = "/**\n * The chart titles are\n * generated by the warm job.\n */\nexport function f() {}\n";
+        assert!(looks_generated(wrapped).is_none());
         let bundle = "var __defProp = Object.defineProperty;\nvar __commonJS = (cb, mod) => 1;\n";
         assert_eq!(looks_generated(bundle), Some("bundled output"));
     }

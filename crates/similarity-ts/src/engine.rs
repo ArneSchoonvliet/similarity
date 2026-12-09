@@ -22,6 +22,7 @@ use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::Instant;
 
 pub const DEFAULT_FUNCTION_EXTENSIONS: &[&str] =
@@ -36,6 +37,8 @@ pub struct SourceFile {
     pub for_types: bool,
     /// Test, story or fixture file (judged on the path below the scanned directory).
     pub is_test: bool,
+    /// Named on the command line: analyzed even if it looks generated.
+    pub explicit: bool,
 }
 
 /// Everything extracted from one file.
@@ -104,7 +107,7 @@ pub fn discover_files(
     let mut files = Vec::new();
     let mut visited = HashSet::new();
 
-    let mut consider = |path: &Path, is_test: bool, files: &mut Vec<SourceFile>| {
+    let mut consider = |path: &Path, is_test: bool, explicit: bool, files: &mut Vec<SourceFile>| {
         let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
             return;
         };
@@ -120,6 +123,7 @@ pub fn discover_files(
                     for_functions,
                     for_types,
                     is_test,
+                    explicit,
                 });
             }
         }
@@ -129,8 +133,8 @@ pub fn discover_files(
         let path = Path::new(path_str);
 
         if path.is_file() {
-            // A file named explicitly is always analyzed.
-            consider(path, false, &mut files);
+            // A file named explicitly is always analyzed, even a test or generated file.
+            consider(path, false, true, &mut files);
         } else if path.is_dir() {
             // Walk the directory respecting .gitignore
             let walker = WalkBuilder::new(path)
@@ -142,10 +146,15 @@ pub fn discover_files(
 
             for entry in walker {
                 let entry = entry?;
-                if !entry.file_type().is_some_and(|t| t.is_file()) {
+                let entry_path = entry.path();
+                // Symlinked files are followed (the walker itself does not follow links, so
+                // linked directories are not entered); `consider` de-duplicates by real path.
+                let is_file = entry
+                    .file_type()
+                    .is_some_and(|t| t.is_file() || (t.is_symlink() && entry_path.is_file()));
+                if !is_file {
                     continue;
                 }
-                let entry_path = entry.path();
 
                 if let Some(ref matcher) = exclude_matcher {
                     // Check both the full path and the path relative to the current directory
@@ -164,7 +173,7 @@ pub fn discover_files(
                 // Only the part below the scanned directory decides whether a file is a test:
                 // a project checked out under ~/tests/ is not all tests.
                 let below_root = entry_path.strip_prefix(path).unwrap_or(entry_path);
-                consider(entry_path, is_test_file(below_root), &mut files);
+                consider(entry_path, is_test_file(below_root), false, &mut files);
             }
         } else {
             eprintln!("Path does not exist or is not accessible: {}", path_str);
@@ -181,7 +190,10 @@ pub fn discover_files(
 /// `path` should be relative to the scanned directory.
 pub fn is_test_file(path: &Path) -> bool {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    if [".spec.", ".test.", ".stories.", ".story.", ".e2e."].iter().any(|m| name.contains(m)) {
+    if [".spec.", ".test.", ".stories.", ".story.", ".e2e.", ".fixture.", ".fixtures."]
+        .iter()
+        .any(|m| name.contains(m))
+    {
         return true;
     }
     path.components().any(|c| {
@@ -223,7 +235,9 @@ fn parse_file(file: &SourceFile) -> ParsedFile {
             return parsed;
         }
     };
-    parsed.generated = syntax_tree::looks_generated(&content);
+    if !file.explicit {
+        parsed.generated = syntax_tree::looks_generated(&content);
+    }
 
     let allocator = Allocator::default();
     let source_type = SourceType::from_path(&file.path).unwrap_or(SourceType::tsx());
@@ -433,6 +447,7 @@ pub fn find_similar_functions<'a>(
     };
 
     let counters: [AtomicU64; 4] = Default::default();
+    #[derive(Default)]
     struct Scratch {
         post_a: PostOrder,
         post_b: PostOrder,
@@ -446,104 +461,100 @@ pub fn find_similar_functions<'a>(
     let mut order: Vec<usize> = (0..entries.len()).collect();
     order.sort_by_key(|&i| std::cmp::Reverse(trees[i].len()));
 
+    // One scratch per worker thread, reused by all its jobs: `seen` has a slot per function,
+    // so allocating it per job (n / 64 jobs) would cost O(n^2). Each thread only locks its
+    // own slot, so the locks are uncontended.
+    let scratches: Vec<Mutex<Scratch>> =
+        (0..rayon::current_num_threads().max(1)).map(|_| Mutex::default()).collect();
+
     let mut matches: Vec<FunctionMatch> = order
         .into_par_iter()
         .with_max_len(64)
-        .map_init(
-            || Scratch {
-                post_a: PostOrder::default(),
-                post_b: PostOrder::default(),
-                ws: TedWorkspace::default(),
-                row: Vec::new(),
-                seen: vec![u32::MAX; entries.len()],
-                candidates: Vec::new(),
-            },
-            |scratch, a| {
-                let size_a = trees[a].len();
-                // distance >= size difference, so similarity <= smaller / larger.
-                let min_size = (threshold * size_a as f64 - 1e-6).ceil().max(0.0) as u32;
-                let max_size = (size_a as f64 / threshold.max(1e-9) + 1e-6).floor() as u32;
-                let mut candidates = std::mem::take(&mut scratch.candidates);
-                index.candidates(
-                    a,
-                    min_size,
-                    max_size,
-                    &mut scratch.seen,
-                    a as u32,
-                    &mut candidates,
+        .map(|a| {
+            let slot = rayon::current_thread_index().unwrap_or(0) % scratches.len();
+            let mut guard = scratches[slot].lock().unwrap_or_else(|e| e.into_inner());
+            let scratch = &mut *guard;
+            if scratch.seen.len() != entries.len() {
+                // Stamps are entry ids, so the array never needs resetting between jobs.
+                scratch.seen = vec![u32::MAX; entries.len()];
+            }
+            let size_a = trees[a].len();
+            // distance >= size difference, so similarity <= smaller / larger.
+            let min_size = (threshold * size_a as f64 - 1e-6).ceil().max(0.0) as u32;
+            let max_size = (size_a as f64 / threshold.max(1e-9) + 1e-6).floor() as u32;
+            let mut candidates = std::mem::take(&mut scratch.candidates);
+            index.candidates(a, min_size, max_size, &mut scratch.seen, a as u32, &mut candidates);
+
+            let mut found = Vec::new();
+            let mut local = [0u64; 4];
+            let mut loaded_a = false;
+            for &b in &candidates {
+                local[0] += 1;
+                let max = size_a.max(trees[b].len());
+                // Cheapest bounds first: shared kinds (sketch, then exact) cap the score at
+                // shared / max, since value matches are a subset of kind matches.
+                let need = threshold * max as f64 - 1e-6;
+                if (sketch_shared(&sketches[a], &sketches[b]) as f64) < need {
+                    continue;
+                }
+                let shared = shared_labels(&profiles[a], &profiles[b]);
+                if (shared as f64) < need {
+                    continue;
+                }
+                let shared_full = shared_full_labels(&profiles[a], &profiles[b]);
+                let bound = similarity_upper_bound(
+                    size_a,
+                    trees[b].len(),
+                    shared,
+                    shared_full,
+                    rename_cost,
                 );
-
-                let mut found = Vec::new();
-                let mut local = [0u64; 4];
-                let mut loaded_a = false;
-                for &b in &candidates {
-                    local[0] += 1;
-                    let max = size_a.max(trees[b].len());
-                    // Cheapest bounds first: shared kinds (sketch, then exact) cap the score at
-                    // shared / max, since value matches are a subset of kind matches.
-                    let need = threshold * max as f64 - 1e-6;
-                    if (sketch_shared(&sketches[a], &sketches[b]) as f64) < need {
-                        continue;
-                    }
-                    let shared = shared_labels(&profiles[a], &profiles[b]);
-                    if (shared as f64) < need {
-                        continue;
-                    }
-                    let shared_full = shared_full_labels(&profiles[a], &profiles[b]);
-                    let bound = similarity_upper_bound(
-                        size_a,
-                        trees[b].len(),
-                        shared,
-                        shared_full,
-                        rename_cost,
-                    );
-                    if f64::from(bound) < threshold - 1e-6 || is_nested(&entries[a], &entries[b]) {
-                        continue;
-                    }
-                    local[1] += 1;
-
-                    let budget = ((1.0 - threshold) * max as f64) as f32 + 1e-3;
-                    let pre = preorder_distance_within(
-                        trees[a],
-                        trees[b],
-                        rename_cost,
-                        budget,
-                        &mut scratch.row,
-                    );
-                    if pre > budget {
-                        continue;
-                    }
-                    local[2] += 1;
-
-                    let (distance, approximate) = if max <= options.exact_size_limit {
-                        local[3] += 1;
-                        if !loaded_a {
-                            scratch.post_a.load(trees[a]);
-                            loaded_a = true;
-                        }
-                        scratch.post_b.load(trees[b]);
-                        let d = tree_edit_distance(
-                            &scratch.post_a,
-                            &scratch.post_b,
-                            rename_cost,
-                            &mut scratch.ws,
-                        );
-                        (d, false)
-                    } else {
-                        (pre, true)
-                    };
-                    let similarity = 1.0 - f64::from(distance) / max as f64;
-                    if similarity >= threshold {
-                        found.push(FunctionMatch { a, b, similarity, approximate });
-                    }
+                if f64::from(bound) < threshold - 1e-6 || is_nested(&entries[a], &entries[b]) {
+                    continue;
                 }
-                scratch.candidates = candidates;
-                for (c, v) in counters.iter().zip(local) {
-                    c.fetch_add(v, Ordering::Relaxed);
+                local[1] += 1;
+
+                let budget = ((1.0 - threshold) * max as f64) as f32 + 1e-3;
+                let pre = preorder_distance_within(
+                    trees[a],
+                    trees[b],
+                    rename_cost,
+                    budget,
+                    &mut scratch.row,
+                );
+                if pre > budget {
+                    continue;
                 }
-                found
-            },
-        )
+                local[2] += 1;
+
+                let (distance, approximate) = if max <= options.exact_size_limit {
+                    local[3] += 1;
+                    if !loaded_a {
+                        scratch.post_a.load(trees[a]);
+                        loaded_a = true;
+                    }
+                    scratch.post_b.load(trees[b]);
+                    let d = tree_edit_distance(
+                        &scratch.post_a,
+                        &scratch.post_b,
+                        rename_cost,
+                        &mut scratch.ws,
+                    );
+                    (d, false)
+                } else {
+                    (pre, true)
+                };
+                let similarity = 1.0 - f64::from(distance) / max as f64;
+                if similarity >= threshold {
+                    found.push(FunctionMatch { a, b, similarity, approximate });
+                }
+            }
+            scratch.candidates = candidates;
+            for (c, v) in counters.iter().zip(local) {
+                c.fetch_add(v, Ordering::Relaxed);
+            }
+            found
+        })
         .flatten()
         .collect();
 

@@ -1,9 +1,10 @@
 #![allow(clippy::uninlined_format_args)]
 
+use similarity_ts::blocks::{find_similar_blocks, Block, BlockOptions};
 use similarity_ts::engine::{
-    find_similar_functions, merge_value_ids, FunctionEntry, ParsedFile, PhaseTimer, SearchOptions,
+    find_similar_functions, merge_value_ids, ParsedFile, PhaseTimer, SearchOptions,
 };
-use similarity_ts::groups::{build_groups, Group};
+use similarity_ts::groups::{build_groups, distinct_members, home_group_numbers, Group};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -75,12 +76,8 @@ pub struct FunctionCheckOptions<'a> {
     pub show_ignored: bool,
     /// Show only the N most impactful groups (0 = all).
     pub limit: usize,
-}
-
-/// Lines that could be removed by keeping a single copy: every member but the largest.
-fn duplicated_lines(group: &Group, entries: &[FunctionEntry]) -> u32 {
-    let lines: Vec<u32> = group.members.iter().map(|&m| entries[m].function.line_count()).collect();
-    lines.iter().sum::<u32>() - lines.iter().max().copied().unwrap_or(0)
+    /// Also report duplicate code blocks inside otherwise different functions.
+    pub blocks: Option<BlockOptions>,
 }
 
 /// Find and report similar functions (within and across files) in already parsed files.
@@ -98,13 +95,19 @@ pub fn check_functions(
     println!("Checking {} files for duplicates...", file_count);
 
     let ignored: Vec<(String, String, u32)> = if opts.show_ignored {
+        let search = &opts.search;
         parsed
             .iter()
-            .filter(|f| f.ok && f.for_functions)
+            .filter(|f| {
+                f.ok && f.for_functions
+                    && (search.include_tests || !f.is_test)
+                    && (search.include_generated || f.generated.is_none())
+            })
             .flat_map(|f| {
+                // Only the functions carrying the directive, not everything nested inside them.
                 f.units
                     .iter()
-                    .filter(|u| u.ignored)
+                    .filter(|u| u.ignored && u.parent.is_none_or(|p| !f.units[p as usize].ignored))
                     .map(|u| (f.path.display().to_string(), u.display_name(), u.start_line))
             })
             .collect()
@@ -147,29 +150,139 @@ pub fn check_functions(
         matches.iter().map(|m| ((m.a, m.b), m.approximate)).collect();
     let pairs: Vec<(usize, usize, f64)> =
         matches.iter().map(|m| (m.a, m.b, m.similarity)).collect();
-    let mut groups = build_groups(&pairs);
+    let paths = PathDisplay::new();
+    let function_member = |m: usize| {
+        let entry = &entries[m];
+        Member {
+            file: &parsed[entry.file].path,
+            start_line: entry.function.start_line,
+            end_line: entry.function.end_line,
+            name: entry.function.display_name(),
+            filter_name: entry.function.display_name(),
+        }
+    };
+    let mut group_count = report_groups(
+        "function",
+        build_groups(&pairs),
+        &function_member,
+        &|rep, m| approximate.get(&(rep.min(m), rep.max(m))) == Some(&true),
+        opts,
+        &paths,
+    );
 
+    if !ignored.is_empty() {
+        println!("Ignored {} function(s) via similarity-ignore directive:", ignored.len());
+        for (file, name, line) in ignored {
+            println!("  {}:{} {}", file, line, name);
+        }
+    }
+
+    if let Some(block_options) = &opts.blocks {
+        println!("\n{}\n", "-".repeat(60));
+        println!("=== Duplicate Code Blocks ===");
+        let (block_matches, stats) = find_similar_blocks(parsed, block_options, &entries, &matches);
+        timer.lap("block search");
+        timer.note(&format!(
+            "blocks: {} lists, {} seeds ({} capped buckets) -> {} identical runs -> {} below threshold, {} explained by function matches, {} nested -> {} matches",
+            stats.lists,
+            stats.seeds,
+            stats.capped_buckets,
+            stats.runs,
+            stats.below_threshold,
+            stats.explained_by_functions,
+            stats.nested,
+            stats.matches
+        ));
+        let mut ids: HashMap<Block, usize> = HashMap::new();
+        let mut blocks: Vec<Block> = Vec::new();
+        let mut id_of = |b: Block| {
+            *ids.entry(b).or_insert_with(|| {
+                blocks.push(b);
+                blocks.len() - 1
+            })
+        };
+        let pairs: Vec<(usize, usize, f64)> =
+            block_matches.iter().map(|m| (id_of(m.a), id_of(m.b), m.similarity)).collect();
+        let block_member = |m: usize| {
+            let block = &blocks[m];
+            let file = &parsed[block.file];
+            let function = block.unit(parsed).map(|u| file.units[u as usize].display_name());
+            Member {
+                file: &file.path,
+                start_line: block.start_line(parsed),
+                end_line: block.end_line(parsed),
+                name: match &function {
+                    Some(name) => format!("in {name}"),
+                    None => "at top level".to_string(),
+                },
+                filter_name: function.unwrap_or_default(),
+            }
+        };
+        group_count += report_groups(
+            "block",
+            build_groups(&pairs),
+            &block_member,
+            &|_, _| false,
+            opts,
+            &paths,
+        );
+    }
+
+    group_count
+}
+
+/// A reported function or block.
+struct Member<'p> {
+    file: &'p Path,
+    start_line: u32,
+    end_line: u32,
+    /// Shown after the location.
+    name: String,
+    /// Matched by `--filter-function` (the function's name).
+    filter_name: String,
+}
+
+impl Member<'_> {
+    fn line_count(&self) -> u32 {
+        self.end_line - self.start_line + 1
+    }
+}
+
+/// Lines that could be removed by keeping a single copy: every member but the largest. When
+/// the representative belongs to another group (and is counted there), every other member.
+fn duplicated_lines<'p>(group: &Group, member: &dyn Fn(usize) -> Member<'p>) -> u32 {
+    let lines: Vec<u32> = group.members.iter().map(|&m| member(m).line_count()).collect();
+    let kept =
+        if group.rep_in_other_group { lines[0] } else { lines.iter().max().copied().unwrap_or(0) };
+    lines.iter().sum::<u32>() - kept
+}
+
+/// Filter, rank and print groups of functions or blocks (`noun`). Returns the number of groups.
+fn report_groups<'p>(
+    noun: &str,
+    mut groups: Vec<Group>,
+    member: &dyn Fn(usize) -> Member<'p>,
+    approximate: &dyn Fn(usize, usize) -> bool,
+    opts: &FunctionCheckOptions,
+    paths: &PathDisplay,
+) -> usize {
     // Optional filters: keep groups where any member matches.
     let mut contents: HashMap<PathBuf, Option<String>> = HashMap::new();
     groups.retain(|group| {
         group.members.iter().any(|&m| {
-            let entry = &entries[m];
+            let member = member(m);
             if let Some(filter) = opts.filter_function {
-                if !entry.function.display_name().contains(filter.as_str()) {
+                if !member.filter_name.contains(filter.as_str()) {
                     return false;
                 }
             }
             if let Some(filter) = opts.filter_function_body {
-                let path = &parsed[entry.file].path;
-                let content =
-                    contents.entry(path.clone()).or_insert_with(|| fs::read_to_string(path).ok());
+                let content = contents
+                    .entry(member.file.to_path_buf())
+                    .or_insert_with(|| fs::read_to_string(member.file).ok());
                 let found = content.as_deref().is_some_and(|c| {
-                    extract_lines_from_content(
-                        c,
-                        entry.function.start_line,
-                        entry.function.end_line,
-                    )
-                    .contains(filter.as_str())
+                    extract_lines_from_content(c, member.start_line, member.end_line)
+                        .contains(filter.as_str())
                 });
                 if !found {
                     return false;
@@ -180,101 +293,92 @@ pub fn check_functions(
     });
 
     if groups.is_empty() {
-        println!("\nNo duplicate functions found!");
-    } else {
-        let impact: Vec<u32> = groups.iter().map(|g| duplicated_lines(g, &entries)).collect();
-        let mut order: Vec<usize> = (0..groups.len()).collect();
-        order.sort_by(|&x, &y| {
-            impact[y]
-                .cmp(&impact[x])
-                .then(
-                    groups[y]
-                        .max_similarity()
-                        .partial_cmp(&groups[x].max_similarity())
-                        .unwrap_or(std::cmp::Ordering::Equal),
-                )
-                .then(groups[x].members.cmp(&groups[y].members))
-        });
+        println!("\nNo duplicate {noun}s found!");
+        return 0;
+    }
 
-        let functions: usize = groups.iter().map(|g| g.members.len()).sum();
-        let total_lines: u32 = impact.iter().sum();
+    let impact: Vec<u32> = groups.iter().map(|g| duplicated_lines(g, member)).collect();
+    let mut order: Vec<usize> = (0..groups.len()).collect();
+    order.sort_by(|&x, &y| {
+        impact[y]
+            .cmp(&impact[x])
+            .then(
+                groups[y]
+                    .max_similarity()
+                    .partial_cmp(&groups[x].max_similarity())
+                    .unwrap_or(std::cmp::Ordering::Equal),
+            )
+            .then(groups[x].members.cmp(&groups[y].members))
+    });
+
+    let covered = distinct_members(&groups);
+    let total_lines: u32 = impact.iter().sum();
+    let home_group = home_group_numbers(&groups, &order);
+    let plural = |n: usize| if n == 1 { "" } else { "s" };
+    println!(
+        "\nFound {} duplicate {noun} group{} covering {} {noun}{} (~{} duplicated lines):",
+        groups.len(),
+        plural(groups.len()),
+        covered,
+        plural(covered),
+        total_lines
+    );
+    println!("{}", "-".repeat(60));
+
+    let shown = if opts.limit > 0 { opts.limit.min(order.len()) } else { order.len() };
+    for (rank, &g) in order.iter().take(shown).enumerate() {
+        let group = &groups[g];
+        let (lo, hi) = (group.min_similarity() * 100.0, group.max_similarity() * 100.0);
+        let range = if (hi - lo).abs() < 0.05 {
+            format!("{:.1}% similar", hi)
+        } else {
+            format!("{:.1}-{:.1}% similar", lo, hi)
+        };
         println!(
-            "\nFound {} duplicate group{} covering {} functions (~{} duplicated lines):",
-            groups.len(),
-            if groups.len() == 1 { "" } else { "s" },
-            functions,
-            total_lines
+            "\nGroup {}: {} {noun}s, {}, ~{} duplicated lines",
+            rank + 1,
+            group.members.len(),
+            range,
+            impact[g]
         );
-        println!("{}", "-".repeat(60));
-
-        let paths = PathDisplay::new();
-        let shown = if opts.limit > 0 { opts.limit.min(order.len()) } else { order.len() };
-        for (rank, &g) in order.iter().take(shown).enumerate() {
-            let group = &groups[g];
-            let (lo, hi) = (group.min_similarity() * 100.0, group.max_similarity() * 100.0);
-            let range = if (hi - lo).abs() < 0.05 {
-                format!("{:.1}% similar", hi)
+        let rep = group.members[0];
+        for (k, &m) in group.members.iter().enumerate() {
+            let member = member(m);
+            let location = format_function_output(
+                &paths.relative(member.file),
+                &member.name,
+                member.start_line,
+                member.end_line,
+            );
+            if k == 0 {
+                match home_group.get(&m) {
+                    Some(n) if group.rep_in_other_group => {
+                        println!("  {}  (also in group {})", location, n)
+                    }
+                    _ => println!("  {}", location),
+                }
             } else {
-                format!("{:.1}-{:.1}% similar", lo, hi)
-            };
-            println!(
-                "\nGroup {}: {} functions, {}, ~{} duplicated lines",
-                rank + 1,
-                group.members.len(),
-                range,
-                impact[g]
-            );
-            let rep = group.members[0];
-            for (k, &m) in group.members.iter().enumerate() {
-                let entry = &entries[m];
-                let location = format_function_output(
-                    &paths.relative(&parsed[entry.file].path),
-                    &entry.function.display_name(),
-                    entry.function.start_line,
-                    entry.function.end_line,
+                let approx = if approximate(rep, m) { "~" } else { "" };
+                println!("  {}  ({}{:.1}%)", location, approx, group.similarity_to_rep[k] * 100.0);
+            }
+        }
+        if opts.print {
+            for &m in &group.members {
+                let member = member(m);
+                show_function_code(
+                    &paths.relative(member.file),
+                    &member.name,
+                    member.start_line,
+                    member.end_line,
                 );
-                if k == 0 {
-                    println!("  {}", location);
-                } else {
-                    let approx = if approximate.get(&(rep.min(m), rep.max(m))) == Some(&true) {
-                        "~"
-                    } else {
-                        ""
-                    };
-                    println!(
-                        "  {}  ({}{:.1}%)",
-                        location,
-                        approx,
-                        group.similarity_to_rep[k] * 100.0
-                    );
-                }
-            }
-            if opts.print {
-                for &m in &group.members {
-                    let entry = &entries[m];
-                    show_function_code(
-                        &paths.relative(&parsed[entry.file].path),
-                        &entry.function.display_name(),
-                        entry.function.start_line,
-                        entry.function.end_line,
-                    );
-                }
             }
         }
-        if shown < order.len() {
-            println!(
-                "\n... {} more group(s) not shown (use --limit 0 to show all)",
-                order.len() - shown
-            );
-        }
     }
-
-    if !ignored.is_empty() {
-        println!("Ignored {} function(s) via similarity-ignore directive:", ignored.len());
-        for (file, name, line) in ignored {
-            println!("  {}:{} {}", file, line, name);
-        }
+    if shown < order.len() {
+        println!(
+            "\n... {} more group(s) not shown (use --limit 0 to show all)",
+            order.len() - shown
+        );
     }
-
     groups.len()
 }

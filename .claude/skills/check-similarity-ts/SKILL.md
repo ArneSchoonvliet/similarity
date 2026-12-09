@@ -12,13 +12,17 @@ paths: "**/*.ts,**/*.tsx,**/*.js,**/*.jsx"
 
 Run `similarity-ts` on the target project to detect duplicate functions and types, then analyze results and propose refactoring.
 
-If `similarity-ts` is not installed, install it from a checkout of this repository (the
-`similarity-ts` crate on crates.io is the upstream version, with a different metric and
-output):
+If `similarity-ts` is not installed, install the prebuilt binary from this repository's
+GitHub Releases (Linux and macOS; it goes to `/usr/local/bin` when writable, otherwise
+`~/.local/bin`):
 
 ```bash
-cargo install --path <checkout>/crates/similarity-ts
+curl -fsSL https://raw.githubusercontent.com/ArneSchoonvliet/similarity/main/install.sh | sh
 ```
+
+On Windows: `irm https://raw.githubusercontent.com/ArneSchoonvliet/similarity/main/install.ps1 | iex`.
+Do not use `cargo install similarity-ts`: the crates.io crate is the upstream version, with a
+different metric and output.
 
 ## Step 1: Run similarity analysis
 
@@ -48,6 +52,10 @@ Group 2: 4 functions, 86.6-92.4% similar, ~315 duplicated lines
 Percentages are the share of the larger function that is unchanged (tree edit distance; a renamed
 variable or changed literal costs half a structural edit).
 
+A second section, "Duplicate Code Blocks", lists statements or JSX pasted into functions that
+are otherwise different (`path:start-end in FunctionName`). These usually become a shared
+helper, hook or component.
+
 ### High-priority
 - **95-100%**: copies. Extract a shared function/component, or delete the stale copy
 - **85-95%**: drifted copies. Parameterize the differences
@@ -75,6 +83,8 @@ to see the code of every member.
 | `--limit <n>` | Show only the n most impactful groups |
 | `--print` | Show code for every group member |
 | `--min-lines <n>` / `--min-tokens <n>` | Minimum function size (defaults 5 lines / 50 syntax nodes) |
+| `--block-min-lines <n>` / `--block-min-tokens <n>` | Minimum code block size (defaults 8 lines / 80 syntax nodes) |
+| `--no-blocks` | Don't report duplicate code blocks |
 | `--min-properties <n>` | Minimum properties for types (default 3) |
 | `--include-tests` | Also check test, story and fixture files |
 | `--include-generated` | Also check generated/minified/bundled files |
