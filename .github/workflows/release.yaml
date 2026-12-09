@@ -50,9 +50,8 @@ jobs:
             os: ubuntu-24.04-arm
           - target: x86_64-apple-darwin
             os: macos-15-intel
-          # Cross-compiled: GitHub's Apple silicon runners are often unavailable ("capacity
-          # constraints"), which would hold up every release. The published binary is run on
-          # Apple silicon by the verify job.
+          # Cross-compiled: GitHub's Apple silicon runners never picked up a job for this
+          # repository ("capacity constraints"), which would hold up every release.
           - target: aarch64-apple-darwin
             os: macos-15-intel
             cross: true
@@ -314,8 +313,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macos-15 is Apple silicon; it can wait for a runner, but the release is out by then.
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15-intel, macos-15, windows-2025]
+        # No Apple silicon (macos-15): those runners never picked up a job for this repository.
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15-intel, windows-2025]
     steps:
       - name: install.sh
         if: runner.os != 'Windows'

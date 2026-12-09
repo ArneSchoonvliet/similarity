@@ -33,7 +33,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+        # No macOS: GitHub's Apple silicon runners never picked up a job for this repository
+        # ("capacity constraints"), and nixpkgs no longer supports Intel Macs.
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
     steps:
       - uses: actions/checkout@v5
 
