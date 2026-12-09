@@ -37,6 +37,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   first lines; `*.fixtures.*` files count as fixtures; a file named on the command line is
   always checked
 - `// similarity-ignore` above a function also covers the callbacks and handlers inside it
+- Piping the output into a command that stops reading early (`similarity-ts . | head`) no
+  longer panics with "Broken pipe" on Linux and macOS
 - The `similarity-core` library was merged into `similarity-ts`
 - mimalloc is the memory allocator on all platforms
 

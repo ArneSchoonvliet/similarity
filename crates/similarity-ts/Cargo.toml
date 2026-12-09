@@ -29,6 +29,9 @@ oxc_syntax = { workspace = true }
 oxc_allocator = { workspace = true }
 mimalloc = { version = "0.1.52", default-features = false }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 assert_cmd = "2.0"
 predicates = "3.0"

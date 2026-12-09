@@ -193,7 +193,8 @@ jobs:
         run: |
           set -euo pipefail
           sh install.sh
-          "$SIMILARITY_TS_INSTALL_DIR/similarity-ts" examples/specs/duplicate-blocks.tsx | grep -q "Duplicate Code Blocks"
+          "$SIMILARITY_TS_INSTALL_DIR/similarity-ts" examples/specs/duplicate-blocks.tsx > output.txt
+          grep -q "Duplicate Code Blocks" output.txt
 
       # Busybox sh, wget and no curl: the smallest environment the installer supports.
       - name: install.sh on Alpine
@@ -202,7 +203,8 @@ jobs:
         run: |
           docker run --rm --network host -v "$PWD:/work" -w /work alpine:3 sh -euc '
             SIMILARITY_TS_BASE_URL=http://127.0.0.1:8765 SIMILARITY_TS_VERSION=0.0.0-test sh install.sh
-            similarity-ts examples/specs/duplicate-blocks.tsx | grep -q "Duplicate Code Blocks"
+            similarity-ts examples/specs/duplicate-blocks.tsx > /tmp/output.txt
+            grep -q "Duplicate Code Blocks" /tmp/output.txt
           '
 
       - name: install.ps1

@@ -559,3 +559,26 @@ export function batchProcessor(batches: Item[][]) {
     run(&["--experimental-overlap", "--overlap-min-window", "8"])
         .stdout(predicate::str::contains("Found 1 duplicate block group"));
 }
+
+/// `similarity-ts . | head` must not panic when the reader closes the pipe early.
+#[cfg(unix)]
+#[test]
+fn test_closed_stdout_pipe_does_not_panic() {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::Stdio;
+
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("a.ts"), "export function a(x: number) { return x + 1; }\n").unwrap();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_similarity-ts"))
+        .arg(dir.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Close the read end before anything is printed.
+    drop(child.stdout.take());
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    assert_eq!(output.status.signal(), Some(libc::SIGPIPE), "{:?}", output.status);
+}

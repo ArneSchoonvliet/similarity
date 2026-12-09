@@ -197,6 +197,14 @@ struct Cli {
 }
 
 fn main() -> anyhow::Result<()> {
+    // Rust ignores SIGPIPE, so printing after the reader has gone (`similarity-ts . | head`)
+    // panics. Restore the default: the process ends quietly, like other command-line tools.
+    #[cfg(unix)]
+    // SAFETY: called before any other thread exists; only changes the signal disposition.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+
     let cli = Cli::parse();
 
     let functions_enabled = !cli.no_functions && !cli.classes_only;
