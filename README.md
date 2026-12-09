@@ -56,6 +56,33 @@ installer only needs `curl` or `wget`, `tar` and `sha256sum` or `shasum`. If the
 restricted, allow `github.com`, `raw.githubusercontent.com` and `*.githubusercontent.com`
 (release downloads).
 
+### Nix
+
+The repository is a flake for Linux (x86_64, arm64) and Apple silicon macOS. It builds from
+source, which takes about a minute the first time:
+
+```bash
+nix run github:ArneSchoonvliet/similarity -- .            # run without installing
+nix profile add github:ArneSchoonvliet/similarity         # install (older Nix: nix profile install)
+nix profile add github:ArneSchoonvliet/similarity/v0.6.0  # a specific release
+```
+
+In a NixOS, nix-darwin or home-manager configuration, add the flake as an input:
+
+```nix
+# flake.nix
+inputs.similarity = {
+  url = "github:ArneSchoonvliet/similarity";
+  inputs.nixpkgs.follows = "nixpkgs";
+};
+
+# configuration.nix or home.nix
+environment.systemPackages = [ inputs.similarity.packages.${pkgs.stdenv.hostPlatform.system}.default ];
+```
+
+or add `inputs.similarity.overlays.default` to `nixpkgs.overlays` and use `pkgs.similarity-ts`.
+nixpkgs no longer supports Intel Macs; use the install script there.
+
 ### From source
 
 ```bash

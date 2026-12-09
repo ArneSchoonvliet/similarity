@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `v*` tag is pushed
 - `install.sh` (Linux, macOS) and `install.ps1` (Windows) install the binary for the current
   platform, with a version pin and a checksum check
+- Nix flake: `nix run github:ArneSchoonvliet/similarity`, `nix profile add`, an overlay for
+  NixOS/home-manager configurations and a `nix develop` shell
 - `--limit`, `--stats`, `--type-threshold`, `--min-properties`, `--include-tests`,
   `--include-generated` and `--rename-cost` for `similarity-ts`
 - `eval_quality` and `sample_pairs` examples for measuring recall, background matches and

@@ -26,6 +26,7 @@ crates/similarity-ts/
 docs/typescript-similarity.md   how the function metric, search and defaults work
 examples/                       small inputs for trying the CLI
 install.sh, install.ps1         install the release binary (Linux/macOS, Windows)
+flake.nix                       Nix package (built from source), overlay and dev shell
 .github/workflows/release.yaml  builds, tests and publishes release binaries for `v*` tags
 ```
 
@@ -45,6 +46,8 @@ install.sh, install.ps1         install the release binary (Linux/macOS, Windows
 
 - Rust, cargo workspace with a single member. oxc_parser for parsing, rayon for parallelism,
   clap for the CLI.
+- With Nix, `nix develop` provides cargo, clippy and rustfmt. The flake builds from
+  `Cargo.lock` with no extra hashes; `nix flake check` builds it and runs the tests.
 - Before pushing, run what `.github/workflows/rust.yaml` runs:
 
   ```bash
