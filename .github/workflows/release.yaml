@@ -50,8 +50,12 @@ jobs:
             os: ubuntu-24.04-arm
           - target: x86_64-apple-darwin
             os: macos-15-intel
+          # Cross-compiled: GitHub's Apple silicon runners are often unavailable ("capacity
+          # constraints"), which would hold up every release. The published binary is run on
+          # Apple silicon by the verify job.
           - target: aarch64-apple-darwin
-            os: macos-15
+            os: macos-15-intel
+            cross: true
           # Also runs on Windows on Arm through emulation.
           - target: x86_64-pc-windows-msvc
             os: windows-2025
@@ -85,12 +89,18 @@ jobs:
 
       - name: Smoke test
         shell: bash
+        env:
+          CROSS: ${{ matrix.cross || false }}
         run: |
           set -euo pipefail
           bin="target/$TARGET/release/similarity-ts"
           [ -f "$bin" ] || bin="$bin.exe"
           if [[ "$TARGET" == *linux* ]]; then
             file "$bin" | tee /dev/stderr | grep -Eq "static(-pie|ally) linked"
+          fi
+          if [ "$CROSS" = true ]; then
+            file "$bin" | tee /dev/stderr | grep -q "Mach-O 64-bit executable arm64"
+            exit 0
           fi
           "$bin" --version
           "$bin" examples/specs/duplicate-blocks.tsx | tee output.txt
@@ -137,8 +147,7 @@ jobs:
           - { name: ubuntu, os: ubuntu-24.04 }
           - { name: ubuntu arm, os: ubuntu-24.04-arm }
           - { name: alpine, os: ubuntu-24.04 }
-          - { name: macos, os: macos-15 }
-          - { name: macos intel, os: macos-15-intel }
+          - { name: macos, os: macos-15-intel }
           - { name: windows, os: windows-2025 }
     steps:
       - uses: actions/checkout@v5
@@ -303,7 +312,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15, windows-2025]
+        # macos-15 is Apple silicon; it can wait for a runner, but the release is out by then.
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15-intel, macos-15, windows-2025]
     steps:
       - name: install.sh
         if: runner.os != 'Windows'

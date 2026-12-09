@@ -28,8 +28,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Release binaries are built for all three.
-        os: [ubuntu-latest, macos-15, windows-2025]
+        # Release binaries are built for all three. Intel macOS, because the Apple silicon
+        # runners are often unavailable.
+        os: [ubuntu-latest, macos-15-intel, windows-2025]
     steps:
       - uses: actions/checkout@v5
 
