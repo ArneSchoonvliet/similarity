@@ -1,18 +1,39 @@
-name: Release Binaries
+name: Release
+
+# Pushing a tag `vX.Y.Z` (matching the version in crates/similarity-ts/Cargo.toml) builds
+# similarity-ts for Linux, macOS and Windows, tests the binaries and the install scripts, and
+# publishes a GitHub Release. Pull requests that touch the release setup run everything except
+# the publishing.
 
 on:
   push:
     tags:
       - "v*"
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/release.yaml"
+      - ".cargo/**"
+      - "install.sh"
+      - "install.ps1"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/similarity-ts/Cargo.toml"
+      - "rust-toolchain.toml"
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing git tag to publish (e.g. v0.5.0)
+        description: Existing tag to build and publish again (e.g. v0.6.0)
         required: true
         type: string
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # The tag being released; empty on pull requests.
+  RELEASE_TAG: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
 
 jobs:
   build:
@@ -22,26 +43,34 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-          - os: macos-15
-            target: aarch64-apple-darwin
-
+          # Static musl binaries: run on any Linux distribution, including Alpine.
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-24.04
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+          # Cross-compiled: GitHub's Apple silicon runners never picked up a job for this
+          # repository ("capacity constraints"), which would hold up every release.
+          - target: aarch64-apple-darwin
+            os: macos-15-intel
+            cross: true
+          # Also runs on Windows on Arm through emulation.
+          - target: x86_64-pc-windows-msvc
+            os: windows-2025
+    env:
+      TARGET: ${{ matrix.target }}
+      # mimalloc is C; compile it against musl too.
+      CC_x86_64_unknown_linux_musl: musl-gcc
+      CC_aarch64_unknown_linux_musl: musl-gcc
     steps:
-      - name: Resolve release tag
-        id: vars
-        shell: bash
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "tag=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
-          fi
-
       - uses: actions/checkout@v5
         with:
-          ref: ${{ steps.vars.outputs.tag }}
-          fetch-depth: 0
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Install musl tools
+        if: contains(matrix.target, 'linux-musl')
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -51,79 +80,257 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: release-binaries-v1
+          key: ${{ matrix.target }}
 
-      - name: Build release binary
-        run: cargo build -p similarity-ts --release --bin similarity-ts --target ${{ matrix.target }}
+      - name: Build
+        shell: bash
+        run: cargo build --locked --release -p similarity-ts --bin similarity-ts --target "$TARGET"
 
-      - name: Package release archive
-        id: package
+      - name: Smoke test
         shell: bash
         env:
-          RELEASE_TAG: ${{ steps.vars.outputs.tag }}
+          CROSS: ${{ matrix.cross || false }}
         run: |
           set -euo pipefail
-          archive_basename="similarity-ts-${RELEASE_TAG}-${{ matrix.target }}"
-          staging_dir="$RUNNER_TEMP/$archive_basename"
+          bin="target/$TARGET/release/similarity-ts"
+          [ -f "$bin" ] || bin="$bin.exe"
+          if [[ "$TARGET" == *linux* ]]; then
+            file "$bin" | tee /dev/stderr | grep -Eq "static(-pie|ally) linked"
+          fi
+          if [ "$CROSS" = true ]; then
+            file "$bin" | tee /dev/stderr | grep -q "Mach-O 64-bit executable arm64"
+            exit 0
+          fi
+          "$bin" --version
+          "$bin" examples/specs/duplicate-blocks.tsx | tee output.txt
+          grep -q "Found 1 duplicate function group" output.txt
+          grep -q "=== Duplicate Code Blocks ===" output.txt
+          if "$bin" --fail-on-duplicates examples/specs/duplicate-blocks.tsx > /dev/null; then
+            echo "--fail-on-duplicates should exit with 1" >&2
+            exit 1
+          fi
 
-          mkdir -p "$staging_dir"
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="similarity-ts-$TARGET"
+          mkdir -p "dist/$name"
+          cp README.md LICENSE "dist/$name/"
+          if [[ "$TARGET" == *windows* ]]; then
+            cp "target/$TARGET/release/similarity-ts.exe" "dist/$name/"
+            (cd dist && 7z a -tzip "$name.zip" "$name" > /dev/null)
+          else
+            cp "target/$TARGET/release/similarity-ts" "dist/$name/"
+            tar -C dist -czf "dist/$name.tar.gz" "$name"
+          fi
+          rm -r "dist/$name"
+          ls -l dist
 
-          cp "target/${{ matrix.target }}/release/similarity-ts" "$staging_dir/"
-
-          cp README.md LICENSE "$staging_dir/"
-
-          tar -C "$RUNNER_TEMP" -czf "$archive_basename.tar.gz" "$archive_basename"
-
-          echo "archive=$archive_basename.tar.gz" >> "$GITHUB_OUTPUT"
-
-      - name: Upload packaged binaries
-        uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@v6
         with:
           name: ${{ matrix.target }}
-          path: ${{ steps.package.outputs.archive }}
+          path: dist/*
           if-no-files-found: error
+
+  # Installs the archives just built with install.sh / install.ps1, served from a local web
+  # server laid out like a GitHub release.
+  install-scripts:
+    name: Install script on ${{ matrix.name }}
+    needs: build
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: ubuntu, os: ubuntu-24.04 }
+          - { name: ubuntu arm, os: ubuntu-24.04-arm }
+          - { name: alpine, os: ubuntu-24.04 }
+          - { name: macos, os: macos-15-intel }
+          - { name: windows, os: windows-2025 }
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - uses: actions/download-artifact@v7
+        with:
+          path: site/download/v0.0.0-test
+          merge-multiple: true
+
+      - name: Serve the archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd site/download/v0.0.0-test
+          if command -v sha256sum > /dev/null; then
+            sha256sum -- * > SHA256SUMS.txt
+          else
+            shasum -a 256 -- * > SHA256SUMS.txt
+          fi
+          cat SHA256SUMS.txt
+          cd ../../..
+          if [ "$RUNNER_OS" = Windows ]; then
+            powershell -NoProfile -Command "Start-Process -WindowStyle Hidden -FilePath python -ArgumentList '-m','http.server','8765','--bind','127.0.0.1','--directory','site'"
+          else
+            nohup python3 -m http.server 8765 --bind 127.0.0.1 --directory site > /dev/null 2>&1 &
+          fi
+          for _ in $(seq 30); do
+            curl -fsS -o /dev/null http://127.0.0.1:8765/download/v0.0.0-test/SHA256SUMS.txt && exit 0
+            sleep 1
+          done
+          echo "The web server did not start" >&2
+          exit 1
+
+      - name: install.sh
+        if: matrix.name != 'windows' && matrix.name != 'alpine'
+        shell: bash
+        env:
+          SIMILARITY_TS_BASE_URL: http://127.0.0.1:8765
+          SIMILARITY_TS_VERSION: v0.0.0-test
+          SIMILARITY_TS_INSTALL_DIR: ${{ runner.temp }}/bin
+        run: |
+          set -euo pipefail
+          sh install.sh
+          "$SIMILARITY_TS_INSTALL_DIR/similarity-ts" examples/specs/duplicate-blocks.tsx > output.txt
+          grep -q "Duplicate Code Blocks" output.txt
+
+      # Busybox sh, wget and no curl: the smallest environment the installer supports.
+      - name: install.sh on Alpine
+        if: matrix.name == 'alpine'
+        shell: bash
+        run: |
+          docker run --rm --network host -v "$PWD:/work" -w /work alpine:3 sh -euc '
+            SIMILARITY_TS_BASE_URL=http://127.0.0.1:8765 SIMILARITY_TS_VERSION=0.0.0-test sh install.sh
+            similarity-ts examples/specs/duplicate-blocks.tsx > /tmp/output.txt
+            grep -q "Duplicate Code Blocks" /tmp/output.txt
+          '
+
+      - name: install.ps1
+        if: matrix.name == 'windows'
+        shell: pwsh
+        env:
+          SIMILARITY_TS_BASE_URL: http://127.0.0.1:8765
+          SIMILARITY_TS_VERSION: v0.0.0-test
+        run: |
+          ./install.ps1
+          $exe = Join-Path $env:LOCALAPPDATA 'Programs\similarity-ts\similarity-ts.exe'
+          $output = & $exe examples/specs/duplicate-blocks.tsx
+          if (-not ($output -match 'Duplicate Code Blocks')) { throw 'similarity-ts did not report the duplicate block' }
+
+      - name: install.ps1 in Windows PowerShell 5.1
+        if: matrix.name == 'windows'
+        shell: powershell
+        env:
+          SIMILARITY_TS_BASE_URL: http://127.0.0.1:8765
+          SIMILARITY_TS_VERSION: v0.0.0-test
+          SIMILARITY_TS_INSTALL_DIR: ${{ runner.temp }}\ps51
+        run: |
+          Get-Content -Raw ./install.ps1 | Invoke-Expression
+          & "$env:SIMILARITY_TS_INSTALL_DIR\similarity-ts.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw 'similarity-ts --version failed' }
 
   publish:
     name: Publish GitHub Release
-    runs-on: ubuntu-latest
-    needs: build
+    if: github.event_name != 'pull_request'
+    needs: [build, install-scripts]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     steps:
-      - name: Resolve release tag
-        id: vars
-        shell: bash
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Check the version
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "tag=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/similarity-ts/Cargo.toml | head -n 1)
+          if [ "v$version" != "$RELEASE_TAG" ]; then
+            echo "Tag $RELEASE_TAG does not match version $version in crates/similarity-ts/Cargo.toml" >&2
+            exit 1
           fi
 
-      - name: Download release archives
-        uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v7
         with:
           path: dist
           merge-multiple: true
 
-      - name: Generate SHA256 checksums
-        shell: bash
+      - name: Write release notes
         run: |
-          set -euo pipefail
-          cd dist
-          shasum -a 256 *.tar.gz > SHA256SUMS.txt
+          {
+            awk -v heading="## [${RELEASE_TAG#v}]" '
+              index($0, "## [") == 1 { if (found) exit; found = (index($0, heading) == 1); next }
+              found
+            ' CHANGELOG.md
+            cat <<EOF
 
-      - name: Publish release assets
-        shell: bash
+          ## Install
+
+          Linux and macOS:
+
+          \`\`\`sh
+          curl -fsSL https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/install.sh | SIMILARITY_TS_VERSION=${RELEASE_TAG} sh
+          \`\`\`
+
+          Windows (PowerShell):
+
+          \`\`\`powershell
+          \$env:SIMILARITY_TS_VERSION = "${RELEASE_TAG}"; irm https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/install.ps1 | iex
+          \`\`\`
+
+          Or download the archive for your platform below and put \`similarity-ts\` on your PATH.
+          Linux binaries are static and run on any distribution.
+          EOF
+          } > notes.md
+          cat notes.md
+
+      - name: Publish
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ steps.vars.outputs.tag }}
         run: |
           set -euo pipefail
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" dist/*.tar.gz dist/SHA256SUMS.txt --clobber
+          cd dist
+          sha256sum -- * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          if gh release view "$RELEASE_TAG" > /dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" ./* --clobber
           else
-            gh release create "$RELEASE_TAG" \
-              --title "$RELEASE_TAG" \
-              --generate-notes \
-              dist/*.tar.gz dist/SHA256SUMS.txt
+            prerelease=()
+            [[ "$RELEASE_TAG" == *-* ]] && prerelease=(--prerelease)
+            # Create as a draft and publish once every file is attached, so that
+            # releases/latest never points at a release without binaries.
+            gh release create "$RELEASE_TAG" --draft --verify-tag "${prerelease[@]}" \
+              --title "similarity-ts $RELEASE_TAG" --notes-file ../notes.md ./*
+            gh release edit "$RELEASE_TAG" --draft=false
           fi
+
+  # Installs the published release the way users do.
+  verify:
+    name: Verify the published release on ${{ matrix.os }}
+    needs: publish
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # No Apple silicon (macos-15): those runners never picked up a job for this repository.
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15-intel, windows-2025]
+    steps:
+      - name: install.sh
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${RELEASE_TAG}/install.sh" \
+            | SIMILARITY_TS_REPO="$GITHUB_REPOSITORY" SIMILARITY_TS_VERSION="$RELEASE_TAG" SIMILARITY_TS_INSTALL_DIR="$RUNNER_TEMP/bin" sh
+          "$RUNNER_TEMP/bin/similarity-ts" --version | grep -qx "similarity-ts ${RELEASE_TAG#v}"
+
+      - name: install.ps1
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:SIMILARITY_TS_REPO = $env:GITHUB_REPOSITORY
+          $env:SIMILARITY_TS_VERSION = $env:RELEASE_TAG
+          irm "https://raw.githubusercontent.com/$env:GITHUB_REPOSITORY/$env:RELEASE_TAG/install.ps1" | iex
+          $version = & "$env:LOCALAPPDATA\Programs\similarity-ts\similarity-ts.exe" --version
+          if ($version -ne "similarity-ts $($env:RELEASE_TAG.TrimStart('v'))") { throw "unexpected version: $version" }

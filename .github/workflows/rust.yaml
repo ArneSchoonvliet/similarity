@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - "crates/**"
+      - ".cargo/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/rust.yaml"
@@ -12,6 +13,7 @@ on:
     branches: [main]
     paths:
       - "crates/**"
+      - ".cargo/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/rust.yaml"
@@ -21,19 +23,20 @@ env:
 
 jobs:
   test:
-    name: Test
-    runs-on: ubuntu-latest
+    name: Test on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
-        rust:
-          - stable
+        # Release binaries are built for all three. Intel macOS, because the Apple silicon
+        # runners are often unavailable.
+        os: [ubuntu-latest, macos-15-intel, windows-2025]
     steps:
       - uses: actions/checkout@v5
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: ${{ matrix.rust }}
           components: rustfmt, clippy
 
       - name: Cache Rust dependencies
@@ -42,9 +45,11 @@ jobs:
           shared-key: "rust-cache-v2"
 
       - name: Check formatting
+        if: runner.os == 'Linux'
         run: cargo fmt --all -- --check
 
       - name: Run clippy
+        if: runner.os == 'Linux'
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings -A clippy::uninlined-format-args -A clippy::only-used-in-recursion
 
       - name: Build
@@ -52,10 +57,6 @@ jobs:
 
       - name: Run tests
         run: cargo test --workspace --verbose
-      
-      - name: Run integration tests
-        run: |
-          cargo test --test '*' --workspace --verbose
 
       - name: Build release
         run: cargo build --workspace --release --verbose

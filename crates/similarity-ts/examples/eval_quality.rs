@@ -8,8 +8,7 @@
 //! 2. Scores random pairs of unrelated, similarly sized functions from <dir> (background):
 //!    the share above a threshold estimates how often unrelated code would be reported.
 //!
-//! Both the new metric (full syntax tree, exact tree edit distance) and the original
-//! similarity-ts metric are measured on the same pairs.
+//! Each rename cost in `RENAME_COSTS` is measured on the same pairs.
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
@@ -20,7 +19,6 @@ use oxc_syntax::scope::ScopeFlags;
 use similarity_ts::engine;
 use similarity_ts::syntax_tree::{self, FunctionUnit, UnitKind};
 use similarity_ts::ted::{tree_edit_distance, PostOrder, TedWorkspace, UnitTree};
-use similarity_ts::{calculate_tsed_from_code, TSEDOptions};
 use std::collections::{HashMap, HashSet};
 
 struct Lcg(u64);
@@ -34,10 +32,7 @@ impl Lcg {
 /// A function as standalone source plus its comparison tree (labels, values, sizes).
 struct Snippet {
     source: String,
-    /// Text of the function itself (for the original metric).
-    function_text: String,
     ext: &'static str,
-    lines: u32,
     tree: (Vec<u32>, Vec<u32>, Vec<u32>),
 }
 
@@ -63,7 +58,7 @@ fn unit_arrays(
     (tree.labels[r.clone()].to_vec(), values, tree.sizes[r].to_vec())
 }
 
-/// Parse a standalone snippet and return its outermost function unit's tree and text.
+/// Parse a standalone snippet and return its outermost function unit's tree.
 fn snippet_from_source(
     source: String,
     ext: &'static str,
@@ -77,9 +72,8 @@ fn snippet_from_source(
     }
     let (tree, units) = syntax_tree::build(&ret.program, &source);
     let unit = units.iter().max_by_key(|u| u.size)?;
-    let tree_arrays = unit_arrays(&tree, unit, interner);
-    let function_text = source[unit.span.start as usize..unit.span.end as usize].to_string();
-    Some(Snippet { lines: unit.line_count(), function_text, ext, tree: tree_arrays, source })
+    let tree = unit_arrays(&tree, unit, interner);
+    Some(Snippet { ext, tree, source })
 }
 
 /// Collects what the mutations need from a snippet.
@@ -242,17 +236,6 @@ fn tree_similarity(
     1.0 - f64::from(d) / a.0.len().max(b.0.len()) as f64
 }
 
-/// The original similarity-ts score (coarse tree + top-down distance + size penalties).
-fn old_similarity(text1: &str, lines1: u32, text2: &str, lines2: u32) -> f64 {
-    let options = TSEDOptions::default();
-    let mut s = calculate_tsed_from_code(text1, text2, "a.tsx", "b.tsx", &options).unwrap_or(0.0);
-    let avg = f64::from(lines1 + lines2) / 2.0;
-    if avg < 10.0 {
-        s *= avg / 10.0;
-    }
-    s
-}
-
 fn wrap(unit: &FunctionUnit, text: &str) -> Option<String> {
     match unit.kind {
         UnitKind::Function
@@ -354,7 +337,7 @@ fn main() {
     }
     println!(" {:>6}", "n");
     for m in MUTATIONS {
-        let mut scores: Vec<Vec<f64>> = vec![Vec::new(); RENAME_COSTS.len() + 1];
+        let mut scores: Vec<Vec<f64>> = vec![Vec::new(); RENAME_COSTS.len()];
         for &i in &chosen {
             let original = &pool[i];
             let Some(source) = mutate(&original.source, original.ext, m, &foreign, &mut rng) else {
@@ -366,19 +349,9 @@ fn main() {
             for (k, &r) in RENAME_COSTS.iter().enumerate() {
                 scores[k].push(new_similarity(original, &copy, r, &mut ws));
             }
-            scores[RENAME_COSTS.len()].push(old_similarity(
-                &original.function_text,
-                original.lines,
-                &copy.function_text,
-                copy.lines,
-            ));
         }
         for (k, s) in scores.iter().enumerate() {
-            let label = if k < RENAME_COSTS.len() {
-                format!("new r={}", RENAME_COSTS[k])
-            } else {
-                "original".to_string()
-            };
+            let label = format!("r={}", RENAME_COSTS[k]);
             print!("{:<36} {:<12}", if k == 0 { m.name } else { "" }, label);
             for t in THRESHOLDS {
                 let share = s.iter().filter(|&&x| x >= t).count() as f64 / s.len().max(1) as f64;
@@ -389,7 +362,7 @@ fn main() {
     }
 
     // Background: random unrelated pairs of similar size (ratio >= 0.8).
-    let mut background: Vec<Vec<f64>> = vec![Vec::new(); RENAME_COSTS.len() + 1];
+    let mut background: Vec<Vec<f64>> = vec![Vec::new(); RENAME_COSTS.len()];
     let mut tries = 0;
     while background[0].len() < 3000 && tries < 200_000 {
         tries += 1;
@@ -402,20 +375,10 @@ fn main() {
         for (k, &r) in RENAME_COSTS.iter().enumerate() {
             background[k].push(new_similarity(a, b, r, &mut ws));
         }
-        background[RENAME_COSTS.len()].push(old_similarity(
-            &a.function_text,
-            a.lines,
-            &b.function_text,
-            b.lines,
-        ));
     }
     println!("\n== Background: random unrelated pairs of similar size scoring >= threshold ==");
     for (k, s) in background.iter().enumerate() {
-        let label = if k < RENAME_COSTS.len() {
-            format!("new r={}", RENAME_COSTS[k])
-        } else {
-            "original".to_string()
-        };
+        let label = format!("r={}", RENAME_COSTS[k]);
         print!("{:<36} {:<12}", "", label);
         for t in THRESHOLDS {
             let share = s.iter().filter(|&&x| x >= t).count() as f64 / s.len().max(1) as f64;

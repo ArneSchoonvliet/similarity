@@ -7,6 +7,12 @@ mod types_report;
 
 use similarity_ts::engine;
 
+// Parsing and the distance search allocate from every core at once. musl's allocator (used by
+// the static Linux release binaries) is slow under that load; mimalloc keeps every platform at
+// the same speed.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[derive(Parser)]
 #[command(name = "similarity-ts")]
 #[command(about = "TypeScript/JavaScript code similarity analyzer")]
@@ -25,7 +31,7 @@ struct Cli {
     #[arg(short, long)]
     threshold: Option<f64>,
 
-    /// Similarity threshold for types only (overrides --threshold for types)
+    /// Similarity threshold for types and classes (overrides --threshold for them)
     #[arg(long)]
     type_threshold: Option<f64>,
 
@@ -153,21 +159,29 @@ struct Cli {
     #[arg(long)]
     exclude: Vec<String>,
 
-    /// Enable experimental overlap detection mode
-    #[arg(long = "experimental-overlap")]
-    overlap: bool,
+    /// Do not report duplicate code blocks (statements or JSX copied into otherwise
+    /// different functions)
+    #[arg(long = "no-blocks")]
+    no_blocks: bool,
 
-    /// Minimum window size for overlap detection (number of nodes)
+    /// Minimum length of a duplicate code block in lines
     #[arg(long, default_value = "8")]
-    overlap_min_window: u32,
+    block_min_lines: u32,
 
-    /// Maximum window size for overlap detection (number of nodes)
-    #[arg(long, default_value = "25")]
-    overlap_max_window: u32,
+    /// Minimum size of a duplicate code block in syntax tree nodes
+    #[arg(long, default_value = "80")]
+    block_min_tokens: u32,
 
-    /// Size tolerance for overlap detection (0.0-1.0)
-    #[arg(long, default_value = "0.25")]
-    overlap_size_tolerance: f64,
+    /// Deprecated, no effect: duplicate code blocks replace the overlap mode and are on by
+    /// default
+    #[arg(long = "experimental-overlap", hide = true)]
+    experimental_overlap: bool,
+    #[arg(long = "overlap-min-window", hide = true)]
+    overlap_min_window: Option<u32>,
+    #[arg(long = "overlap-max-window", hide = true)]
+    overlap_max_window: Option<u32>,
+    #[arg(long = "overlap-size-tolerance", hide = true)]
+    overlap_size_tolerance: Option<f64>,
 
     /// Exit with code 1 if duplicates are found
     #[arg(long)]
@@ -183,18 +197,25 @@ struct Cli {
 }
 
 fn main() -> anyhow::Result<()> {
+    // Rust ignores SIGPIPE, so printing after the reader has gone (`similarity-ts . | head`)
+    // panics. Restore the default: the process ends quietly, like other command-line tools.
+    #[cfg(unix)]
+    // SAFETY: called before any other thread exists; only changes the signal disposition.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+
     let cli = Cli::parse();
 
     let functions_enabled = !cli.no_functions && !cli.classes_only;
     let types_enabled = (cli.types && !cli.no_types) && !cli.classes_only;
     let classes_enabled = cli.classes || cli.classes_only;
-    let overlap_enabled = cli.overlap;
     let unified_types_enabled = cli.unified_types && !cli.no_unified_types;
     let include_type_literals = true; // Always include type literals
 
     // Validate that at least one analyzer is enabled
-    if !functions_enabled && !types_enabled && !classes_enabled && !overlap_enabled {
-        eprintln!("Error: At least one analyzer must be enabled. Remove --no-types to enable type checking, use --classes for class checking, use --overlap for overlap detection, or remove --no-functions.");
+    if !functions_enabled && !types_enabled && !classes_enabled {
+        eprintln!("Error: At least one analyzer must be enabled. Remove --no-functions or --no-types, or use --classes for class checking.");
         return Err(anyhow::anyhow!("No analyzer enabled"));
     }
 
@@ -251,6 +272,14 @@ fn main() -> anyhow::Result<()> {
                     include_tests: cli.include_tests,
                     ..engine::SearchOptions::default()
                 },
+                blocks: (!cli.no_blocks).then(|| similarity_ts::blocks::BlockOptions {
+                    threshold: function_threshold,
+                    rename_cost: cli.rename_cost.clamp(0.0, 1.0) as f32,
+                    min_lines: cli.block_min_lines,
+                    min_nodes: cli.block_min_tokens,
+                    include_generated: cli.include_generated,
+                    include_tests: cli.include_tests,
+                }),
                 print: cli.print,
                 filter_function: cli.filter_function.as_ref(),
                 filter_function_body: cli.filter_function_body.as_ref(),
@@ -314,26 +343,6 @@ fn main() -> anyhow::Result<()> {
             cli.show_ignored,
         )?;
         total_duplicates += class_duplicate_count;
-    }
-
-    // Run overlap analysis if enabled
-    if overlap_enabled && (functions_enabled || types_enabled || classes_enabled) {
-        println!("\n{}\n", separator);
-    }
-
-    if overlap_enabled {
-        println!("=== Overlap Detection ===");
-        let overlap_duplicate_count = check_overlaps(
-            cli.paths,
-            type_threshold,
-            cli.extensions.as_ref(),
-            cli.print,
-            cli.overlap_min_window,
-            cli.overlap_max_window,
-            cli.overlap_size_tolerance,
-            &cli.exclude,
-        )?;
-        total_duplicates += overlap_duplicate_count;
     }
 
     // Exit with code 1 if duplicates found and --fail-on-duplicates is set
@@ -420,11 +429,13 @@ fn check_types(
 
     println!("Checking {} files for similar types...\n", type_files.len());
 
-    let skipped_tests = type_files.iter().filter(|f| !filters.include_tests && f.is_test).count();
+    // Files with parse errors are skipped anyway; count only the ones skipped by a filter.
+    let skipped_tests =
+        type_files.iter().filter(|f| f.ok && !filters.include_tests && f.is_test).count();
     let skipped_generated = type_files
         .iter()
         .filter(|f| {
-            f.generated.is_some()
+            f.ok && f.generated.is_some()
                 && !filters.include_generated
                 && (filters.include_tests || !f.is_test)
         })
@@ -801,209 +812,6 @@ fn format_type_literal_context(context: &similarity_ts::TypeLiteralContext) -> S
             format!("Arrow function '{}' return type", name)
         }
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn check_overlaps(
-    paths: Vec<String>,
-    threshold: f64,
-    extensions: Option<&Vec<String>>,
-    print: bool,
-    min_window_size: u32,
-    max_window_size: u32,
-    size_tolerance: f64,
-    exclude_patterns: &[String],
-) -> anyhow::Result<usize> {
-    use ignore::WalkBuilder;
-    use similarity_ts::{find_overlaps_across_files, OverlapOptions};
-    use std::collections::{HashMap, HashSet};
-    use std::fs;
-    use std::path::Path;
-
-    let default_extensions = vec!["js", "ts", "jsx", "tsx", "mjs", "mts", "cjs", "cts"];
-    let exts: Vec<&str> =
-        extensions.map_or(default_extensions, |v| v.iter().map(String::as_str).collect());
-
-    let exclude_matcher = create_exclude_matcher(exclude_patterns);
-    let mut files = Vec::new();
-    let mut visited = HashSet::new();
-
-    // Process each path
-    for path_str in &paths {
-        let path = Path::new(path_str);
-
-        if path.is_file() {
-            // If it's a file, check extension and add it
-            if let Some(ext) = path.extension() {
-                if let Some(ext_str) = ext.to_str() {
-                    if exts.contains(&ext_str) {
-                        if let Ok(canonical) = path.canonicalize() {
-                            if visited.insert(canonical.clone()) {
-                                files.push(path.to_path_buf());
-                            }
-                        }
-                    }
-                }
-            }
-        } else if path.is_dir() {
-            // If it's a directory, walk it respecting .gitignore
-            let walker = WalkBuilder::new(path)
-                .follow_links(false)
-                .git_ignore(true) // Respect .gitignore files
-                .git_global(true) // Respect global gitignore
-                .git_exclude(true) // Respect .git/info/exclude
-                .build();
-
-            for entry in walker {
-                let entry = entry?;
-                let entry_path = entry.path();
-
-                // Skip if not a file
-                if !entry_path.is_file() {
-                    continue;
-                }
-
-                // Check if path should be excluded
-                if let Some(ref matcher) = exclude_matcher {
-                    // Check both the full path and relative path from the search root
-                    if matcher.is_match(entry_path) {
-                        continue;
-                    }
-
-                    // Also check relative path from current directory
-                    if let Ok(current_dir) = std::env::current_dir() {
-                        if let Ok(relative) = entry_path.strip_prefix(&current_dir) {
-                            if matcher.is_match(relative) {
-                                continue;
-                            }
-                        }
-                    }
-                }
-
-                // Check extension
-                if let Some(ext) = entry_path.extension() {
-                    if let Some(ext_str) = ext.to_str() {
-                        if exts.contains(&ext_str) {
-                            // Get canonical path to avoid duplicates
-                            if let Ok(canonical) = entry_path.canonicalize() {
-                                if visited.insert(canonical.clone()) {
-                                    files.push(entry_path.to_path_buf());
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        } else {
-            eprintln!("Warning: Path not found: {}", path_str);
-        }
-    }
-
-    if files.is_empty() {
-        println!("No JavaScript/TypeScript files found in specified paths");
-        return Ok(0);
-    }
-
-    println!("Checking {} files for overlapping code...\n", files.len());
-
-    // Read all file contents
-    let mut file_contents = HashMap::new();
-    for file in &files {
-        match fs::read_to_string(file) {
-            Ok(content) => {
-                let file_str = file.to_string_lossy().to_string();
-                file_contents.insert(file_str, content);
-            }
-            Err(e) => {
-                eprintln!("Error reading {}: {}", file.display(), e);
-            }
-        }
-    }
-
-    // Set up overlap options
-    let options = OverlapOptions { min_window_size, max_window_size, threshold, size_tolerance };
-
-    // Find overlaps
-    let overlaps = find_overlaps_across_files(&file_contents, &options)?;
-
-    if overlaps.is_empty() {
-        println!("\nNo code overlaps found!");
-    } else {
-        println!("\nCode overlaps found:");
-        println!("{}", "-".repeat(60));
-
-        for overlap_with_files in &overlaps {
-            let overlap = &overlap_with_files.overlap;
-            let source_path = get_relative_path(&overlap_with_files.source_file);
-            let target_path = get_relative_path(&overlap_with_files.target_file);
-
-            println!(
-                "\nSimilarity: {:.2}% | {} nodes | {}",
-                overlap.similarity * 100.0,
-                overlap.node_count,
-                overlap.node_type
-            );
-            println!(
-                "  {}:{} | L{}-{} in function: {}",
-                source_path,
-                overlap.source_lines.0,
-                overlap.source_lines.0,
-                overlap.source_lines.1,
-                overlap.source_function
-            );
-            println!(
-                "  {}:{} | L{}-{} in function: {}",
-                target_path,
-                overlap.target_lines.0,
-                overlap.target_lines.0,
-                overlap.target_lines.1,
-                overlap.target_function
-            );
-
-            if print {
-                // Extract and display the overlapping code
-                if let Some(source_content) = file_contents.get(&overlap_with_files.source_file) {
-                    if let Some(target_content) = file_contents.get(&overlap_with_files.target_file)
-                    {
-                        println!("\n\x1b[36m--- Source Code ---\x1b[0m");
-                        if let Ok(source_segment) = extract_code_lines(
-                            source_content,
-                            overlap.source_lines.0,
-                            overlap.source_lines.1,
-                        ) {
-                            println!("{}", source_segment);
-                        }
-
-                        println!("\n\x1b[36m--- Target Code ---\x1b[0m");
-                        if let Ok(target_segment) = extract_code_lines(
-                            target_content,
-                            overlap.target_lines.0,
-                            overlap.target_lines.1,
-                        ) {
-                            println!("{}", target_segment);
-                        }
-                    }
-                }
-            }
-        }
-
-        println!("\nTotal overlaps found: {}", overlaps.len());
-    }
-
-    Ok(overlaps.len())
-}
-
-fn extract_code_lines(code: &str, start_line: u32, end_line: u32) -> Result<String, String> {
-    let lines: Vec<_> = code.lines().collect();
-
-    if start_line as usize > lines.len() || end_line as usize > lines.len() {
-        return Err("Line numbers out of bounds".to_string());
-    }
-
-    let start = (start_line as usize).saturating_sub(1);
-    let end = (end_line as usize).min(lines.len());
-
-    Ok(lines[start..end].join("\n"))
 }
 
 fn show_comparison_details(result: &similarity_ts::TypeComparisonResult) {

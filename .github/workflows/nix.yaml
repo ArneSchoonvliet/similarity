@@ -1,0 +1,54 @@
+name: Nix
+
+# Builds the flake (including the test suite) so `nix run` / `nix profile add` keep working
+# when the code or Cargo.lock change.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "flake.nix"
+      - "flake.lock"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/**"
+      - ".github/workflows/nix.yaml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "flake.nix"
+      - "flake.lock"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/**"
+      - ".github/workflows/nix.yaml"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Nix on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # No macOS: GitHub's Apple silicon runners never picked up a job for this repository
+        # ("capacity constraints"), and nixpkgs no longer supports Intel Macs.
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: cachix/install-nix-action@v31
+
+      - name: Check formatting
+        if: runner.os == 'Linux' && runner.arch == 'X64'
+        run: nix run nixpkgs#nixfmt -- --check flake.nix
+
+      - name: Build and test
+        run: nix flake check -L
+
+      - name: Run
+        run: |
+          nix run . -- examples/specs/duplicate-blocks.tsx > output.txt
+          grep -q "=== Duplicate Code Blocks ===" output.txt

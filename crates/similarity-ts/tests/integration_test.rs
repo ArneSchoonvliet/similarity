@@ -46,7 +46,7 @@ export function computeTotal(values: number[]): number {
         .arg("20")
         .assert()
         .success()
-        .stdout(predicate::str::contains("Found 1 duplicate group"))
+        .stdout(predicate::str::contains("Found 1 duplicate function group"))
         .stdout(predicate::str::contains("calculateSum"))
         .stdout(predicate::str::contains("computeTotal"))
         .stdout(predicate::str::contains("% similar"));
@@ -300,7 +300,7 @@ export function aggregateAmount(items: number[]): number {
         .arg("20")
         .assert()
         .success()
-        .stdout(predicate::str::contains("Found 1 duplicate group covering 3 functions"))
+        .stdout(predicate::str::contains("Found 1 duplicate function group covering 3 functions"))
         .stdout(predicate::str::contains("calculateSum"))
         .stdout(predicate::str::contains("computeTotal"))
         .stdout(predicate::str::contains("aggregateAmount"));
@@ -426,7 +426,7 @@ fn test_files_are_skipped_by_default_and_included_on_request() {
         .arg("--include-tests")
         .assert()
         .success()
-        .stdout(predicate::str::contains("Found 1 duplicate group"))
+        .stdout(predicate::str::contains("Found 1 duplicate function group"))
         .stdout(predicate::str::contains("summarizeOrders"));
 }
 
@@ -444,7 +444,7 @@ fn test_project_inside_a_tests_directory_is_not_treated_as_tests() {
         .arg("--no-types")
         .assert()
         .success()
-        .stdout(predicate::str::contains("Found 1 duplicate group"));
+        .stdout(predicate::str::contains("Found 1 duplicate function group"));
 }
 
 #[test]
@@ -498,7 +498,87 @@ export function renderReport(rows: Row[], options: Options): string {
         .arg("--no-types")
         .assert()
         .success()
-        .stdout(predicate::str::contains("Found 1 duplicate group covering 2 functions"))
+        .stdout(predicate::str::contains("Found 1 duplicate function group covering 2 functions"))
         .stdout(predicate::str::contains("summarizeInvoices"))
         .stdout(predicate::str::contains("renderReport").not());
+}
+
+#[test]
+fn test_duplicate_blocks_are_reported_by_default_and_can_be_disabled() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("processors.ts"),
+        r#"export function simpleProcessor(items: Item[]) {
+  const output = [];
+  for (let i = 0; i < items.length; i++) {
+    if (items[i].value > 0) {
+      output.push({
+        id: items[i].id,
+        value: items[i].value * 2,
+        timestamp: new Date(),
+      });
+    }
+  }
+  return output;
+}
+
+export function batchProcessor(batches: Item[][]) {
+  const allResults = [];
+  for (const batch of batches) {
+    const batchResults = [];
+    for (let i = 0; i < batch.length; i++) {
+      if (batch[i].value > 0) {
+        batchResults.push({
+          id: batch[i].id,
+          value: batch[i].value * 2,
+          timestamp: new Date(),
+        });
+      }
+    }
+    allResults.push(batchResults);
+  }
+  return allResults;
+}
+"#,
+    )
+    .unwrap();
+
+    let run = |extra: &[&str]| {
+        let mut cmd = Command::cargo_bin("similarity-ts").unwrap();
+        cmd.arg(dir.path()).args(["--no-types", "--block-min-tokens", "40"]).args(extra);
+        cmd.assert().success()
+    };
+    run(&[])
+        .stdout(predicate::str::contains("No duplicate functions found!"))
+        .stdout(predicate::str::contains("=== Duplicate Code Blocks ==="))
+        .stdout(predicate::str::contains("Found 1 duplicate block group covering 2 blocks"))
+        .stdout(predicate::str::contains("processors.ts:2-11 in simpleProcessor"))
+        .stdout(predicate::str::contains("processors.ts:18-27 in batchProcessor"));
+    run(&["--no-blocks"]).stdout(predicate::str::contains("Duplicate Code Blocks").not());
+    // The old overlap flags are accepted and ignored.
+    run(&["--experimental-overlap", "--overlap-min-window", "8"])
+        .stdout(predicate::str::contains("Found 1 duplicate block group"));
+}
+
+/// `similarity-ts . | head` must not panic when the reader closes the pipe early.
+#[cfg(unix)]
+#[test]
+fn test_closed_stdout_pipe_does_not_panic() {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::Stdio;
+
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("a.ts"), "export function a(x: number) { return x + 1; }\n").unwrap();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_similarity-ts"))
+        .arg(dir.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Close the read end before anything is printed.
+    drop(child.stdout.take());
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    assert_eq!(output.status.signal(), Some(libc::SIGPIPE), "{:?}", output.status);
 }

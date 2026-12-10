@@ -32,7 +32,12 @@ Reports `User` / `Customer` and `ApiResponse` / `ServiceResponse`.
 More type inputs: `examples/specs/type-similarity/`, `examples/many_types.ts`,
 `examples/specs/test_type_literals.ts`, `examples/specs/test_cross_type_comparison.ts`.
 
-## Partial overlaps (experimental)
+## Duplicate code blocks
 
-`examples/overlap-detection/` contains inputs for `--experimental-overlap`; see
-`examples/overlap-detection/parameter-analysis.md`.
+```bash
+similarity-ts examples/specs/duplicate-blocks.tsx --no-types
+```
+
+`OrdersTable` and `TicketList` do different things, but both contain the same fetch effect and
+the same pagination footer. The effect is a function of its own and is reported under
+functions; the footer (lines 60-77 and 125-142) is reported under "Duplicate Code Blocks".
